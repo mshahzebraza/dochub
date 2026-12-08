@@ -18,11 +18,11 @@ dochub keeps one hub. Documents stay registered when you pause a workspace and c
 ## Install
 
 ```bash
-git clone <this-repo> ~/src/dochub   # or any path
+git clone https://github.com/mshahzebraza/dochub.git ~/src/dochub
 cd ~/src/dochub
 ./install.sh
 dochub up
-open http://127.0.0.1:8747/
+# open http://127.0.0.1:8747/
 ```
 
 `install.sh` puts `dochub` on `~/.local/bin`, installs `marked.js`, and optionally enables a systemd user unit.
