@@ -25,7 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 HOST = "127.0.0.1"
 PORT = 8747
@@ -500,81 +500,135 @@ def render_hub(reg: dict[str, Any], *, org: str | None = None, workspace: str | 
     for d in docs:
         tree.setdefault(d["org"], {}).setdefault(d["workspace"], []).append(d)
 
+    live_n = sum(1 for d in docs if d.get("status") == "mounted")
+    paused_n = len(docs) - live_n
+    crumb = ""
+    if org and workspace:
+        crumb = (
+            f'<p class="crumb"><a href="/">hub</a><span>/</span>'
+            f'<a href="/o/{urllib.parse.quote(org)}/">{_esc(org)}</a>'
+            f'<span>/</span>{_esc(workspace)}</p>'
+        )
+    elif org:
+        crumb = f'<p class="crumb"><a href="/">hub</a><span>/</span>{_esc(org)}</p>'
+
     parts = [
         "<!DOCTYPE html>",
         '<html lang="en"><head><meta charset="utf-8">',
-        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+        '<meta name="viewport" content="width=device-width, initial-scale=1">',
         "<title>dochub</title>",
+        '<link rel="preconnect" href="https://fonts.googleapis.com">',
+        '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>',
+        '<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">',
         "<style>",
-        ":root{--bg:#0f1419;--fg:#e7ecf1;--muted:#8b98a5;--live:#3dd68c;--paused:#f5a524;",
-        "--card:#1a2332;--line:#2a3544;--danger:#f07178;--btn:#243044}",
-        "body{margin:0;font:15px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--fg)}",
-        "main{max-width:920px;margin:0 auto;padding:2rem 1.25rem 4rem}",
-        "h1{font-size:1.6rem;margin:0 0 .25rem} h2{font-size:1.15rem;margin:1.75rem 0 .5rem}",
-        "h3{font-size:1rem;margin:1rem 0 .35rem;color:var(--muted)}",
-        "p.lead{color:var(--muted);margin:0 0 1.5rem}",
-        "a{color:#6cb6ff;text-decoration:none} a:hover{text-decoration:underline}",
+        ":root{",
+        "--bg:#10141c;--bg2:#161c27;--fg:#e8eef6;--muted:#8b97a8;--live:#3ecf8e;--paused:#e8a23a;",
+        "--card:#1a2230;--line:#2a3548;--danger:#e86a73;--btn:#222b3a;--accent:#7eb6ff;",
+        "--rack:#c45c26;--shadow:0 12px 40px rgba(0,0,0,.35)}",
+        "*{box-sizing:border-box}",
+        "body{margin:0;min-height:100vh;color:var(--fg);font:15px/1.55 'IBM Plex Sans',system-ui,sans-serif;",
+        "background:radial-gradient(900px 420px at 12% -10%,#1c2838 0%,transparent 55%),",
+        "radial-gradient(700px 380px at 100% 0%,#1a1820 0%,transparent 50%),var(--bg)}",
+        "main{max-width:880px;margin:0 auto;padding:2rem 1.25rem 4.5rem}",
+        ".mast{display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;",
+        "gap:1rem;margin-bottom:1.35rem;padding-bottom:1.1rem;border-bottom:1px solid var(--line)}",
+        ".brand{display:flex;align-items:baseline;gap:.65rem}",
+        ".brand h1{font:600 1.85rem/1 'IBM Plex Mono',ui-monospace,monospace;margin:0;letter-spacing:-.03em}",
+        ".brand .port{font:500 .78rem/1 'IBM Plex Mono',monospace;color:var(--rack);",
+        "border:1px solid color-mix(in srgb,var(--rack) 45%,transparent);padding:.28rem .5rem;border-radius:999px}",
+        ".stats{display:flex;gap:.55rem;flex-wrap:wrap}",
+        ".stat{font:500 .75rem/1 'IBM Plex Mono',monospace;color:var(--muted);",
+        "background:var(--card);border:1px solid var(--line);padding:.4rem .65rem;border-radius:999px}",
+        ".stat strong{color:var(--fg);font-weight:600}",
+        ".lead{color:var(--muted);margin:0 0 1.35rem;max-width:40rem}",
+        ".lead code{font-family:'IBM Plex Mono',ui-monospace,monospace;font-size:.86em;",
+        "background:var(--bg2);padding:.05rem .35rem;border-radius:4px}",
+        ".crumb{color:var(--muted);font:500 .85rem/1.4 'IBM Plex Mono',monospace;margin:0 0 1rem}",
+        ".crumb a{color:var(--accent);text-decoration:none}.crumb a:hover{text-decoration:underline}",
+        ".crumb span{margin:0 .35rem;opacity:.5}",
+        "a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}",
         "a.disabled{color:var(--muted);pointer-events:none;text-decoration:line-through}",
-        ".toc{border:1px solid var(--line);border-radius:8px;padding:1rem 1.1rem;background:var(--card);margin-bottom:1.5rem}",
-        ".toc ul{margin:.25rem 0;padding-left:1.2rem}",
-        ".doc{border-top:1px solid var(--line);padding:.85rem 0}",
-        ".badge{display:inline-block;font-size:.7rem;font-weight:700;letter-spacing:.04em;",
-        "padding:.15rem .45rem;border-radius:4px;vertical-align:middle;margin-right:.4rem}",
-        ".badge.live{background:rgba(61,214,140,.15);color:var(--live)}",
-        ".badge.paused{background:rgba(245,165,36,.15);color:var(--paused)}",
-        ".summary{color:var(--muted);margin:.2rem 0}",
-        ".meta{font-size:.8rem;color:var(--muted)}",
-        ".actions{display:flex;flex-wrap:wrap;gap:.4rem;margin-top:.55rem}",
+        ".toc{border:1px solid var(--line);border-radius:12px;padding:1rem 1.15rem 1.05rem;",
+        "background:linear-gradient(180deg,var(--card),var(--bg2));margin-bottom:1.75rem;box-shadow:var(--shadow)}",
+        ".toc-label{display:block;font:600 .72rem/1 'IBM Plex Mono',monospace;letter-spacing:.08em;",
+        "text-transform:uppercase;color:var(--muted);margin-bottom:.65rem}",
+        ".toc ul{margin:.2rem 0;padding-left:1.1rem}.toc li{margin:.28rem 0}",
+        ".empty{border:1px dashed var(--line);border-radius:12px;padding:1.5rem 1.25rem;background:var(--bg2);",
+        "color:var(--muted);margin:1rem 0 2rem}.empty code{font-family:'IBM Plex Mono',monospace;color:var(--fg)}",
+        ".empty strong{color:var(--fg);display:block;margin-bottom:.35rem;font-weight:600}",
+        "h2{font:600 1.05rem/1.3 'IBM Plex Mono',monospace;margin:2rem 0 .65rem;letter-spacing:-.02em}",
+        "h3{font:500 .92rem/1.3 'IBM Plex Sans',sans-serif;margin:1.15rem 0 .45rem;color:var(--muted)}",
+        ".doc{border:1px solid var(--line);border-radius:12px;padding:1rem 1.05rem .95rem;background:var(--card);",
+        "margin:0 0 .75rem;transition:border-color .15s ease,transform .15s ease}",
+        ".doc:hover{border-color:#3a4b63}",
+        ".doc-title{display:flex;flex-wrap:wrap;align-items:center;gap:.45rem;font-weight:600}",
+        ".badge{display:inline-block;font:600 .68rem/1 'IBM Plex Mono',monospace;letter-spacing:.06em;",
+        "padding:.22rem .48rem;border-radius:999px;vertical-align:middle}",
+        ".badge.live{background:rgba(62,207,142,.14);color:var(--live);border:1px solid rgba(62,207,142,.28)}",
+        ".badge.paused{background:rgba(232,162,58,.12);color:var(--paused);border:1px solid rgba(232,162,58,.28)}",
+        ".summary{color:var(--muted);margin:.4rem 0 .2rem}",
+        ".meta{font:400 .78rem/1.4 'IBM Plex Mono',monospace;color:var(--muted);margin:.15rem 0 0;",
+        "overflow-wrap:anywhere}",
+        ".actions{display:flex;flex-wrap:wrap;gap:.4rem;margin-top:.7rem;padding-top:.7rem;",
+        "border-top:1px solid var(--line)}",
         ".btn{appearance:none;border:1px solid var(--line);background:var(--btn);color:var(--fg);",
-        "font:inherit;font-size:.8rem;padding:.28rem .65rem;border-radius:6px;cursor:pointer;",
-        "text-decoration:none;display:inline-block;line-height:1.2}",
-        "a.btn{color:var(--fg)} a.btn:hover{text-decoration:none}",
-        ".btn:hover{border-color:#3d4f66} .btn:disabled,.btn.disabled{opacity:.45;pointer-events:none}",
-        ".btn.danger{border-color:#6a3038;color:#ffb4b8} .btn.danger:hover{border-color:var(--danger)}",
+        "font:500 .78rem/1.2 'IBM Plex Sans',system-ui,sans-serif;padding:.38rem .7rem;border-radius:8px;",
+        "cursor:pointer;text-decoration:none;display:inline-block}",
+        "a.btn{color:var(--fg)}a.btn:hover{text-decoration:none;border-color:#455872}",
+        ".btn:hover{border-color:#455872}.btn:focus-visible{outline:2px solid var(--accent);outline-offset:2px}",
+        ".btn:disabled,.btn.disabled{opacity:.4;pointer-events:none}",
+        ".btn.danger{border-color:#6a3038;color:#ffb4b8}.btn.danger:hover{border-color:var(--danger)}",
         ".btn.ghost{background:transparent;color:var(--muted)}",
         "#toast{position:fixed;bottom:1rem;right:1rem;background:#152033;border:1px solid var(--line);",
-        "padding:.6rem .9rem;border-radius:8px;display:none;z-index:20;max-width:20rem;font-size:.85rem}",
+        "padding:.65rem .9rem;border-radius:10px;display:none;z-index:20;max-width:22rem;font-size:.85rem;",
+        "box-shadow:var(--shadow)}",
         "#toast.show{display:block}",
+        "@media (max-width:640px){.brand h1{font-size:1.5rem}}",
+        "@media (prefers-reduced-motion:reduce){.doc{transition:none}}",
         "</style></head><body><main>",
-        "<h1>dochub</h1>",
-        f'<p class="lead">Local document hub on <code>{HOST}:{PORT}</code>. '
-        "Pause keeps the entry; resume restores the same URL. "
-        "Buttons call the local API; Copy cmd is for pasting into an AI session.</p>",
+        '<header class="mast">',
+        '<div class="brand"><h1>dochub</h1>',
+        f'<span class="port">{HOST}:{PORT}</span></div>',
+        f'<div class="stats"><span class="stat"><strong>{len(docs)}</strong> docs</span>',
+        f'<span class="stat"><strong>{live_n}</strong> live</span>',
+        f'<span class="stat"><strong>{paused_n}</strong> paused</span></div>',
+        "</header>",
+        '<p class="lead">One localhost hub for HTML and Markdown. Pause keeps the registry; '
+        "resume restores the same URL. Actions hit the local API; "
+        "<code>Copy cmd</code> is for an AI session.</p>",
+        crumb,
         '<div id="toast" role="status"></div>',
     ]
 
-    if org and workspace:
-        parts.append(
-            f'<p><a href="/">← hub</a> · <a href="/o/{urllib.parse.quote(org)}/">{_esc(org)}</a>'
-            f" · {_esc(workspace)}</p>"
-        )
-    elif org:
-        parts.append(f'<p><a href="/">← hub</a> · {_esc(org)}</p>')
-
     # TOC
-    parts.append('<nav class="toc"><strong>Contents</strong><ul>')
+    parts.append('<nav class="toc" aria-label="Contents"><span class="toc-label">Contents</span>')
     if not tree:
-        parts.append("<li><em>No documents registered.</em></li>")
-    for o, wss in sorted(tree.items()):
-        parts.append(f'<li><a href="/o/{urllib.parse.quote(o)}/">{_esc(o)}</a><ul>')
-        for w, ds in sorted(wss.items()):
-            parts.append(
-                f'<li><a href="/o/{urllib.parse.quote(o)}/w/{urllib.parse.quote(w)}/">{_esc(w)}</a>'
-                f" ({len(ds)})<ul>"
-            )
-            for d in sorted(ds, key=lambda x: x["slug"]):
-                live = d.get("status") == "mounted"
-                badge = "LIVE" if live else "PAUSED"
-                href = doc_url(d) if live else "#"
-                cls = "" if live else ' class="disabled"'
+        parts.append(
+            '<div class="empty"><strong>No documents yet</strong>'
+            "Register one with <code>dochub add … --mount</code>, then refresh.</div>"
+        )
+    else:
+        parts.append("<ul>")
+        for o, wss in sorted(tree.items()):
+            parts.append(f'<li><a href="/o/{urllib.parse.quote(o)}/">{_esc(o)}</a><ul>')
+            for w, ds in sorted(wss.items()):
                 parts.append(
-                    f'<li><span class="badge {"live" if live else "paused"}">{badge}</span>'
-                    f'<a href="{href}"{cls}>{_esc(d.get("title") or d["slug"])}</a>'
-                    f' — {_esc(d.get("summary") or "")}</li>'
+                    f'<li><a href="/o/{urllib.parse.quote(o)}/w/{urllib.parse.quote(w)}/">{_esc(w)}</a>'
+                    f" ({len(ds)})<ul>"
                 )
+                for d in sorted(ds, key=lambda x: x["slug"]):
+                    live = d.get("status") == "mounted"
+                    badge = "LIVE" if live else "PAUSED"
+                    href = doc_url(d) if live else "#"
+                    cls = "" if live else ' class="disabled"'
+                    parts.append(
+                        f'<li><span class="badge {"live" if live else "paused"}">{badge}</span> '
+                        f'<a href="{href}"{cls}>{_esc(d.get("title") or d["slug"])}</a></li>'
+                    )
+                parts.append("</ul></li>")
             parts.append("</ul></li>")
-        parts.append("</ul></li>")
-    parts.append("</ul></nav>")
+        parts.append("</ul>")
+    parts.append("</nav>")
 
     # Detail sections
     for o, wss in sorted(tree.items()):
@@ -592,18 +646,19 @@ def render_hub(reg: dict[str, Any], *, org: str | None = None, workspace: str | 
                 link = (
                     f'<a href="{href}">{title}</a>'
                     if live
-                    else f'<a class="disabled" href="#">{title}</a> (paused)'
+                    else f'<a class="disabled" href="#">{title}</a>'
                 )
-                parts.append('<div class="doc">')
+                parts.append('<article class="doc">')
                 parts.append(
-                    f'<div><span class="badge {"live" if live else "paused"}">{badge}</span>{link}</div>'
+                    f'<div class="doc-title"><span class="badge {"live" if live else "paused"}">'
+                    f"{badge}</span>{link}</div>"
                 )
                 parts.append(f'<p class="summary">{_esc(d.get("summary") or "No summary.")}</p>')
                 parts.append(
                     f'<p class="meta"><code>{_esc(d["id"])}</code> · {_esc(d.get("path", ""))}</p>'
                 )
                 parts.append(_doc_actions_html(d))
-                parts.append("</div>")
+                parts.append("</article>")
 
     parts.append(
         """
@@ -684,39 +739,43 @@ def render_markdown_page(title: str, source: str, *, raw_href: str) -> str:
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>{_esc(title)}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
   <style>
     :root {{
-      --bg:#0f1419; --fg:#e7ecf1; --muted:#8b98a5; --card:#1a2332; --line:#2a3544;
-      --accent:#6cb6ff; --code-bg:#121820; --quote:#2a3544;
+      --bg:#10141c; --fg:#e8eef6; --muted:#8b97a8; --card:#1a2230; --line:#2a3548;
+      --accent:#7eb6ff; --code-bg:#161c27; --quote:#3a4b63; --rack:#c45c26;
     }}
-    body {{ margin:0; font:16px/1.55 system-ui,sans-serif; background:var(--bg); color:var(--fg); }}
+    body {{ margin:0; font:16px/1.6 'IBM Plex Sans',system-ui,sans-serif; background:
+      radial-gradient(900px 420px at 12% -10%,#1c2838 0%,transparent 55%), var(--bg); color:var(--fg); }}
     header {{
       position:sticky; top:0; z-index:5; display:flex; flex-wrap:wrap; gap:.75rem; align-items:center;
-      justify-content:space-between; padding:.7rem 1.25rem; border-bottom:1px solid var(--line);
-      background:rgba(15,20,25,.92); backdrop-filter:blur(8px);
+      justify-content:space-between; padding:.75rem 1.25rem; border-bottom:1px solid var(--line);
+      background:rgba(16,20,28,.92); backdrop-filter:blur(10px);
     }}
     header a {{ color:var(--accent); text-decoration:none; font-size:.9rem; }}
     header a:hover {{ text-decoration:underline; }}
-    header .meta {{ color:var(--muted); font-size:.85rem; }}
-    main {{ max-width:48rem; margin:0 auto; padding:1.5rem 1.25rem 4rem; }}
-    .md h1,.md h2,.md h3,.md h4 {{ line-height:1.25; margin:1.4rem 0 .6rem; }}
-    .md h1 {{ font-size:1.85rem; border-bottom:1px solid var(--line); padding-bottom:.35rem; }}
-    .md h2 {{ font-size:1.4rem; }}
-    .md h3 {{ font-size:1.15rem; color:#c5d0db; }}
+    header .meta {{ color:var(--muted); font:500 .85rem/1.3 'IBM Plex Mono',monospace; }}
+    main {{ max-width:48rem; margin:0 auto; padding:1.6rem 1.25rem 4rem; }}
+    .md h1,.md h2,.md h3,.md h4 {{ line-height:1.25; margin:1.4rem 0 .6rem; font-family:'IBM Plex Sans',system-ui,sans-serif; }}
+    .md h1 {{ font-size:1.85rem; border-bottom:1px solid var(--line); padding-bottom:.4rem; letter-spacing:-.02em; }}
+    .md h2 {{ font-size:1.35rem; }}
+    .md h3 {{ font-size:1.1rem; color:#c5d0db; }}
     .md p,.md ul,.md ol,.md pre,.md blockquote,.md table {{ margin:0 0 1rem; }}
     .md a {{ color:var(--accent); }}
-    .md code {{ font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:.9em;
+    .md code {{ font-family:'IBM Plex Mono',ui-monospace,monospace; font-size:.88em;
       background:var(--code-bg); padding:.1rem .35rem; border-radius:4px; }}
-    .md pre {{ background:var(--code-bg); border:1px solid var(--line); border-radius:8px;
+    .md pre {{ background:var(--code-bg); border:1px solid var(--line); border-radius:10px;
       padding:1rem; overflow:auto; }}
     .md pre code {{ background:none; padding:0; }}
-    .md blockquote {{ border-left:3px solid var(--quote); margin-left:0; padding:.2rem 0 .2rem 1rem; color:var(--muted); }}
+    .md blockquote {{ border-left:3px solid var(--rack); margin-left:0; padding:.2rem 0 .2rem 1rem; color:var(--muted); }}
     .md table {{ border-collapse:collapse; width:100%; display:block; overflow:auto; }}
-    .md th,.md td {{ border:1px solid var(--line); padding:.4rem .55rem; text-align:left; }}
+    .md th,.md td {{ border:1px solid var(--line); padding:.45rem .6rem; text-align:left; }}
     .md th {{ background:var(--card); }}
     .md hr {{ border:0; border-top:1px solid var(--line); margin:1.5rem 0; }}
     .md img {{ max-width:100%; }}
-    .err {{ color:#f07178; }}
+    .err {{ color:#e86a73; }}
   </style>
 </head>
 <body>

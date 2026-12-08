@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1 — 2026-12-08
+
+- Light hub UI polish: IBM Plex, masthead with port + doc counts, card layout, clearer empty state.
+- Matching markdown viewer chrome.
+- README screenshots (`docs/screenshots/`).
+
 ## 0.1.0 — 2026-12-08
 
 - First packaged release as a standalone tool (not SaaS).

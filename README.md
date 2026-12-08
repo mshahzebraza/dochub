@@ -9,6 +9,20 @@ http://127.0.0.1:8747/
 
 Not a SaaS. Not a process/agent monitor. A personal CLI + daemon you run on your machine — useful whether you work in **Herder, tmux, Zellij, Ghostty splits, Rex, or a plain terminal**.
 
+### Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/hub.png" alt="dochub hub index with LIVE and PAUSED docs" width="820" />
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/workspace.png" alt="Workspace view with Pause Resume Remove actions" width="820" />
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/markdown-viewer.png" alt="Markdown viewer rendering a local .md document" width="820" />
+</p>
+
 ## Why
 
 AI coding sessions keep spawning `python3 -m http.server 87xx` for every review page. You forget which pane owns which port. Switching projects kills the wrong server or leaves orphans.
