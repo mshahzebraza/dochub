@@ -1,0 +1,83 @@
+# dochub
+
+**One localhost hub for local HTML and Markdown artifacts.**  
+Fixed port. Durable registry. Pause without losing entries. Agents stop inventing random ports.
+
+```text
+http://127.0.0.1:8747/
+```
+
+Not a SaaS. Not a process/agent monitor. A personal CLI + daemon you run on your machine — useful whether you work in **Herder, tmux, Zellij, Ghostty splits, Rex, or a plain terminal**.
+
+## Why
+
+AI coding sessions keep spawning `python3 -m http.server 87xx` for every review page. You forget which pane owns which port. Switching projects kills the wrong server or leaves orphans.
+
+dochub keeps one hub. Documents stay registered when you pause a workspace and come back later at the **same URL**.
+
+## Install
+
+```bash
+git clone <this-repo> ~/src/dochub   # or any path
+cd ~/src/dochub
+./install.sh
+dochub up
+open http://127.0.0.1:8747/
+```
+
+`install.sh` puts `dochub` on `~/.local/bin`, installs `marked.js`, and optionally enables a systemd user unit.
+
+## Agent setup (friends / other harnesses)
+
+Install the rule or skill so agents use the hub:
+
+| Harness | What to install |
+|---|---|
+| Claude Code / Desktop Code | Copy `agent/rules/dochub.md` into `~/.claude/rules/` (or `~/.agents/rules/` and link) |
+| Cursor | Add `agent/SKILL.md` under skills, or paste the rule into global rules |
+| Codex / others | Point global instructions at `agent/rules/dochub.md` |
+
+Agents should run:
+
+```bash
+dochub up
+dochub add --org <org> --workspace <ws> --slug <slug> \
+  --path <absolute-dir-or-file> --title "…" --summary "…" --mount
+```
+
+Then hand you `http://127.0.0.1:8747/d/<org>/<ws>/<slug>/`.
+
+## CLI
+
+```bash
+dochub version
+dochub up | down | open
+dochub add --org O --workspace W --slug S --path PATH [--title T] [--summary S] [--mount]
+dochub pause [--org O] [--workspace W] [--slug S]   # no args = all
+dochub resume […]
+dochub rm --org O --workspace W --slug S | --all [--delete-files]
+dochub status [--json]
+```
+
+Pause ≠ delete. Remove drops the registry entry. `--delete-files` only deletes under `~/.local/share/dochub/files/`.
+
+## Hub UI
+
+- Index by org → workspace → doc, with summary and LIVE/PAUSED
+- Buttons: Open, Pause/Resume, Remove (API), Copy cmd (for pasting into an AI session)
+- Markdown renders in-browser; `?raw=1` for plain text
+
+## What it does not do
+
+- Track agents, panes, or project dev servers
+- Sync across machines
+- Bind outside localhost
+- Replace Agent-Native Plan’s own local bridge
+
+## Source vs build
+
+There is **no build step**. `bin/dochub` is the program (Python 3). Edit source, restart the daemon (`systemctl --user restart dochub` or `dochub down && dochub up`).
+
+## License
+
+MIT — see [LICENSE](LICENSE).

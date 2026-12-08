@@ -1,0 +1,1130 @@
+#!/usr/bin/env python3
+"""dochub — single localhost hub for local HTML/MD artifacts on 127.0.0.1:8747.
+
+Registry lives at ~/.local/share/dochub/registry.json.
+Pause keeps entries; remount restores stable URLs.
+
+Terminal-agnostic: works with Herder, tmux, Zellij, Ghostty splits, Rex, or a plain shell.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import mimetypes
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+__version__ = "0.1.0"
+
+HOST = "127.0.0.1"
+PORT = 8747
+HUB_URL = f"http://{HOST}:{PORT}/"
+DATA_DIR = Path(os.environ.get("DOCHUB_DATA", Path.home() / ".local/share/dochub"))
+REGISTRY_PATH = DATA_DIR / "registry.json"
+PID_PATH = DATA_DIR / "dochub.pid"
+LOG_PATH = DATA_DIR / "dochub.log"
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+# Vendored marked.js: repo checkout, ~/.local install, or DATA_DIR fallback.
+_MARKED_CANDIDATES = (
+    _REPO_ROOT / "lib" / "marked.min.js",
+    Path(__file__).resolve().parent.parent / "lib" / "dochub" / "marked.min.js",
+    Path.home() / ".local" / "lib" / "dochub" / "marked.min.js",
+    DATA_DIR / "static" / "marked.min.js",
+)
+
+
+def marked_js_path() -> Path | None:
+    for p in _MARKED_CANDIDATES:
+        if p.is_file():
+            return p
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Registry
+# ---------------------------------------------------------------------------
+
+def _now() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _ensure_data_dir() -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    (DATA_DIR / "files").mkdir(parents=True, exist_ok=True)
+
+
+def load_registry() -> dict[str, Any]:
+    _ensure_data_dir()
+    if not REGISTRY_PATH.exists():
+        return {"version": 1, "docs": []}
+    try:
+        data = json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {"version": 1, "docs": []}
+    if not isinstance(data, dict) or "docs" not in data:
+        return {"version": 1, "docs": []}
+    return data
+
+
+def save_registry(reg: dict[str, Any]) -> None:
+    _ensure_data_dir()
+    tmp = REGISTRY_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(reg, indent=2, sort_keys=False) + "\n", encoding="utf-8")
+    tmp.replace(REGISTRY_PATH)
+
+
+def doc_id(org: str, workspace: str, slug: str) -> str:
+    return f"{org}/{workspace}/{slug}"
+
+
+def find_docs(
+    reg: dict[str, Any],
+    *,
+    org: str | None = None,
+    workspace: str | None = None,
+    slug: str | None = None,
+) -> list[dict[str, Any]]:
+    out = []
+    for d in reg.get("docs", []):
+        if org and d.get("org") != org:
+            continue
+        if workspace and d.get("workspace") != workspace:
+            continue
+        if slug and d.get("slug") != slug:
+            continue
+        out.append(d)
+    return out
+
+
+def upsert_doc(reg: dict[str, Any], doc: dict[str, Any]) -> dict[str, Any]:
+    docs = reg.setdefault("docs", [])
+    for i, existing in enumerate(docs):
+        if existing.get("id") == doc["id"]:
+            docs[i] = doc
+            return doc
+    docs.append(doc)
+    return doc
+
+
+def remove_docs(
+    reg: dict[str, Any],
+    *,
+    org: str | None = None,
+    workspace: str | None = None,
+    slug: str | None = None,
+    all_docs: bool = False,
+) -> list[dict[str, Any]]:
+    if all_docs:
+        removed = list(reg.get("docs", []))
+        reg["docs"] = []
+        return removed
+    keep = []
+    removed = []
+    for d in reg.get("docs", []):
+        match = True
+        if org and d.get("org") != org:
+            match = False
+        if workspace and d.get("workspace") != workspace:
+            match = False
+        if slug and d.get("slug") != slug:
+            match = False
+        if match and (org or workspace or slug):
+            removed.append(d)
+        else:
+            keep.append(d)
+    reg["docs"] = keep
+    return removed
+
+
+def set_status(
+    reg: dict[str, Any],
+    status: str,
+    *,
+    org: str | None = None,
+    workspace: str | None = None,
+    slug: str | None = None,
+    all_docs: bool = False,
+) -> list[dict[str, Any]]:
+    # No filters means every document (same as --all).
+    apply_all = all_docs or not (org or workspace or slug)
+    changed = []
+    for d in reg.get("docs", []):
+        if not apply_all:
+            if org and d.get("org") != org:
+                continue
+            if workspace and d.get("workspace") != workspace:
+                continue
+            if slug and d.get("slug") != slug:
+                continue
+        d["status"] = status
+        d["updated_at"] = _now()
+        changed.append(d)
+    return changed
+
+
+def doc_url(doc: dict[str, Any]) -> str:
+    return f"http://{HOST}:{PORT}/d/{doc['org']}/{doc['workspace']}/{doc['slug']}/"
+
+
+def validate_slug_part(name: str, label: str) -> str:
+    if not name or not all(c.isalnum() or c in "-_" for c in name):
+        raise SystemExit(f"invalid {label}: {name!r} (use letters, digits, -, _)")
+    return name
+
+
+# ---------------------------------------------------------------------------
+# Daemon process helpers
+# ---------------------------------------------------------------------------
+
+def daemon_pid() -> int | None:
+    if not PID_PATH.exists():
+        return None
+    try:
+        pid = int(PID_PATH.read_text(encoding="utf-8").strip())
+    except (ValueError, OSError):
+        return None
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return None
+    return pid
+
+
+def port_in_use() -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.5)
+        return s.connect_ex((HOST, PORT)) == 0
+
+
+def wait_for_port(timeout: float = 5.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if port_in_use():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def cmd_up(_: argparse.Namespace) -> int:
+    pid = daemon_pid()
+    if pid and port_in_use():
+        print(f"dochub already running (pid {pid}) at {HUB_URL}")
+        return 0
+    if port_in_use():
+        print(f"port {PORT} is in use but pid file missing; refuse to start", file=sys.stderr)
+        return 1
+    if pid and not port_in_use():
+        PID_PATH.unlink(missing_ok=True)
+
+    _ensure_data_dir()
+    script = Path(__file__).resolve()
+    log = open(LOG_PATH, "a", encoding="utf-8")
+    proc = subprocess.Popen(
+        [sys.executable, str(script), "_serve"],
+        stdout=log,
+        stderr=log,
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+    if not wait_for_port():
+        print("dochub failed to bind; see", LOG_PATH, file=sys.stderr)
+        return 1
+    PID_PATH.write_text(str(proc.pid) + "\n", encoding="utf-8")
+    print(f"dochub up (pid {proc.pid}) {HUB_URL}")
+    return 0
+
+
+def cmd_down(_: argparse.Namespace) -> int:
+    pid = daemon_pid()
+    if not pid:
+        if port_in_use():
+            print(f"port {PORT} is open but no pid file; stop it manually", file=sys.stderr)
+            return 1
+        print("dochub is not running")
+        return 0
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError as e:
+        print(f"could not signal pid {pid}: {e}", file=sys.stderr)
+        PID_PATH.unlink(missing_ok=True)
+        return 1
+    for _ in range(50):
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            break
+        time.sleep(0.05)
+    else:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    PID_PATH.unlink(missing_ok=True)
+    print("dochub down")
+    return 0
+
+
+def cmd_open(_: argparse.Namespace) -> int:
+    print(HUB_URL)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI: add / pause / resume / rm / status
+# ---------------------------------------------------------------------------
+
+def cmd_add(args: argparse.Namespace) -> int:
+    org = validate_slug_part(args.org, "org")
+    workspace = validate_slug_part(args.workspace, "workspace")
+    slug = validate_slug_part(args.slug, "slug")
+    path = Path(args.path).expanduser().resolve()
+    if not path.exists():
+        print(f"path does not exist: {path}", file=sys.stderr)
+        return 1
+    kind = args.kind
+    if kind == "auto":
+        if path.is_file() and path.suffix.lower() in {".md", ".markdown"}:
+            kind = "md"
+        elif path.is_file() and path.suffix.lower() in {".html", ".htm"}:
+            kind = "html"
+        elif path.is_dir():
+            kind = "dir"
+        else:
+            kind = "file"
+
+    title = args.title or slug.replace("-", " ").replace("_", " ")
+    summary = args.summary or ""
+    status = "mounted" if args.mount else "paused"
+    now = _now()
+
+    reg = load_registry()
+    existing = find_docs(reg, org=org, workspace=workspace, slug=slug)
+    created = existing[0]["created_at"] if existing else now
+    doc = {
+        "id": doc_id(org, workspace, slug),
+        "org": org,
+        "workspace": workspace,
+        "slug": slug,
+        "title": title,
+        "summary": summary,
+        "path": str(path),
+        "kind": kind,
+        "status": status,
+        "created_at": created,
+        "updated_at": now,
+        "session_hint": args.session_hint or "",
+    }
+    upsert_doc(reg, doc)
+    save_registry(reg)
+
+    if args.mount and not (daemon_pid() and port_in_use()):
+        rc = cmd_up(argparse.Namespace())
+        if rc != 0:
+            return rc
+
+    print(doc_url(doc))
+    print(f"status={doc['status']} id={doc['id']}")
+    return 0
+
+
+def _filter_args(args: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "org": getattr(args, "org", None) or None,
+        "workspace": getattr(args, "workspace", None) or None,
+        "slug": getattr(args, "slug", None) or None,
+        "all_docs": bool(getattr(args, "all", False)),
+    }
+
+
+def cmd_pause(args: argparse.Namespace) -> int:
+    filt = _filter_args(args)
+    if not filt["all_docs"] and not (filt["org"] or filt["workspace"] or filt["slug"]):
+        filt["all_docs"] = True
+    reg = load_registry()
+    changed = set_status(reg, "paused", **filt)
+    save_registry(reg)
+    print(f"paused {len(changed)} doc(s)")
+    for d in changed:
+        print(f"  {d['id']}")
+    return 0
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    filt = _filter_args(args)
+    if not filt["all_docs"] and not (filt["org"] or filt["workspace"] or filt["slug"]):
+        filt["all_docs"] = True
+    if not (daemon_pid() and port_in_use()):
+        rc = cmd_up(argparse.Namespace())
+        if rc != 0:
+            return rc
+    reg = load_registry()
+    changed = set_status(reg, "mounted", **filt)
+    save_registry(reg)
+    print(f"resumed {len(changed)} doc(s)")
+    for d in changed:
+        print(f"  {doc_url(d)}")
+    return 0
+
+
+def cmd_rm(args: argparse.Namespace) -> int:
+    filt = _filter_args(args)
+    if not filt["all_docs"] and not (filt["org"] or filt["workspace"] or filt["slug"]):
+        print("rm needs --org/--workspace/--slug or --all", file=sys.stderr)
+        return 1
+    reg = load_registry()
+    removed = remove_docs(reg, **filt)
+    save_registry(reg)
+    if args.delete_files:
+        for d in removed:
+            p = Path(d["path"])
+            # Only delete under dochub files store, never arbitrary project paths
+            try:
+                files_root = (DATA_DIR / "files").resolve()
+                rp = p.resolve()
+                if files_root in rp.parents or rp == files_root:
+                    if rp.is_file():
+                        rp.unlink(missing_ok=True)
+                    elif rp.is_dir():
+                        import shutil
+
+                        shutil.rmtree(rp, ignore_errors=True)
+            except OSError:
+                pass
+    print(f"removed {len(removed)} doc(s)")
+    for d in removed:
+        print(f"  {d['id']}")
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    reg = load_registry()
+    docs = find_docs(
+        reg,
+        org=args.org or None,
+        workspace=args.workspace or None,
+        slug=args.slug or None,
+    )
+    running = bool(daemon_pid() and port_in_use())
+    payload = {
+        "hub": HUB_URL,
+        "running": running,
+        "pid": daemon_pid(),
+        "port": PORT,
+        "count": len(docs),
+        "docs": [
+            {
+                **{k: d.get(k) for k in (
+                    "id", "org", "workspace", "slug", "title", "summary",
+                    "path", "kind", "status", "created_at", "updated_at",
+                    "session_hint",
+                )},
+                "url": doc_url(d),
+                "live": running and d.get("status") == "mounted",
+            }
+            for d in docs
+        ],
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+    print(f"hub: {HUB_URL}  running={running}  pid={payload['pid']}")
+    if not docs:
+        print("(no documents)")
+        return 0
+    for d in payload["docs"]:
+        badge = "LIVE" if d["live"] else d["status"].upper()
+        print(f"[{badge}] {d['id']}")
+        print(f"       {d['title']} — {d['summary'] or '(no summary)'}")
+        print(f"       {d['url']}")
+        print(f"       {d['path']}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# HTTP server
+# ---------------------------------------------------------------------------
+
+def _safe_under(root: Path, rel: str) -> Path | None:
+    """Resolve rel under root; return None if escape attempted."""
+    root = root.resolve()
+    candidate = (root / rel).resolve()
+    try:
+        candidate.relative_to(root)
+    except ValueError:
+        return None
+    return candidate
+
+
+def _doc_actions_html(d: dict[str, Any]) -> str:
+    live = d.get("status") == "mounted"
+    org, workspace, slug = d["org"], d["workspace"], d["slug"]
+    cmd_pause = f"dochub pause --org {org} --workspace {workspace} --slug {slug}"
+    cmd_resume = f"dochub resume --org {org} --workspace {workspace} --slug {slug}"
+    cmd_rm = f"dochub rm --org {org} --workspace {workspace} --slug {slug}"
+    toggle_label = "Pause" if live else "Resume"
+    toggle_action = "pause" if live else "resume"
+    toggle_cmd = cmd_pause if live else cmd_resume
+    open_href = doc_url(d) if live else "#"
+    open_cls = ' class="btn"' if live else ' class="btn disabled"'
+    open_attrs = "" if live else ' aria-disabled="true"'
+    return (
+        f'<div class="actions" data-org="{_esc(org)}" data-workspace="{_esc(workspace)}" '
+        f'data-slug="{_esc(slug)}">'
+        f'<a{open_cls} href="{open_href}"{open_attrs}>Open</a>'
+        f'<button type="button" class="btn" data-action="{toggle_action}">{toggle_label}</button>'
+        f'<button type="button" class="btn danger" data-action="rm">Remove</button>'
+        f'<button type="button" class="btn ghost" data-action="copy" '
+        f'data-cmd="{_esc(toggle_cmd)}" title="Copy CLI for an AI session">Copy cmd</button>'
+        f'<button type="button" class="btn ghost" data-action="copy" '
+        f'data-cmd="{_esc(cmd_rm)}" title="Copy remove command">Copy rm</button>'
+        f"</div>"
+    )
+
+
+def render_hub(reg: dict[str, Any], *, org: str | None = None, workspace: str | None = None) -> str:
+    docs = find_docs(reg, org=org, workspace=workspace)
+    # group
+    tree: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for d in docs:
+        tree.setdefault(d["org"], {}).setdefault(d["workspace"], []).append(d)
+
+    parts = [
+        "<!DOCTYPE html>",
+        '<html lang="en"><head><meta charset="utf-8">',
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+        "<title>dochub</title>",
+        "<style>",
+        ":root{--bg:#0f1419;--fg:#e7ecf1;--muted:#8b98a5;--live:#3dd68c;--paused:#f5a524;",
+        "--card:#1a2332;--line:#2a3544;--danger:#f07178;--btn:#243044}",
+        "body{margin:0;font:15px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--fg)}",
+        "main{max-width:920px;margin:0 auto;padding:2rem 1.25rem 4rem}",
+        "h1{font-size:1.6rem;margin:0 0 .25rem} h2{font-size:1.15rem;margin:1.75rem 0 .5rem}",
+        "h3{font-size:1rem;margin:1rem 0 .35rem;color:var(--muted)}",
+        "p.lead{color:var(--muted);margin:0 0 1.5rem}",
+        "a{color:#6cb6ff;text-decoration:none} a:hover{text-decoration:underline}",
+        "a.disabled{color:var(--muted);pointer-events:none;text-decoration:line-through}",
+        ".toc{border:1px solid var(--line);border-radius:8px;padding:1rem 1.1rem;background:var(--card);margin-bottom:1.5rem}",
+        ".toc ul{margin:.25rem 0;padding-left:1.2rem}",
+        ".doc{border-top:1px solid var(--line);padding:.85rem 0}",
+        ".badge{display:inline-block;font-size:.7rem;font-weight:700;letter-spacing:.04em;",
+        "padding:.15rem .45rem;border-radius:4px;vertical-align:middle;margin-right:.4rem}",
+        ".badge.live{background:rgba(61,214,140,.15);color:var(--live)}",
+        ".badge.paused{background:rgba(245,165,36,.15);color:var(--paused)}",
+        ".summary{color:var(--muted);margin:.2rem 0}",
+        ".meta{font-size:.8rem;color:var(--muted)}",
+        ".actions{display:flex;flex-wrap:wrap;gap:.4rem;margin-top:.55rem}",
+        ".btn{appearance:none;border:1px solid var(--line);background:var(--btn);color:var(--fg);",
+        "font:inherit;font-size:.8rem;padding:.28rem .65rem;border-radius:6px;cursor:pointer;",
+        "text-decoration:none;display:inline-block;line-height:1.2}",
+        "a.btn{color:var(--fg)} a.btn:hover{text-decoration:none}",
+        ".btn:hover{border-color:#3d4f66} .btn:disabled,.btn.disabled{opacity:.45;pointer-events:none}",
+        ".btn.danger{border-color:#6a3038;color:#ffb4b8} .btn.danger:hover{border-color:var(--danger)}",
+        ".btn.ghost{background:transparent;color:var(--muted)}",
+        "#toast{position:fixed;bottom:1rem;right:1rem;background:#152033;border:1px solid var(--line);",
+        "padding:.6rem .9rem;border-radius:8px;display:none;z-index:20;max-width:20rem;font-size:.85rem}",
+        "#toast.show{display:block}",
+        "</style></head><body><main>",
+        "<h1>dochub</h1>",
+        f'<p class="lead">Local document hub on <code>{HOST}:{PORT}</code>. '
+        "Pause keeps the entry; resume restores the same URL. "
+        "Buttons call the local API; Copy cmd is for pasting into an AI session.</p>",
+        '<div id="toast" role="status"></div>',
+    ]
+
+    if org and workspace:
+        parts.append(
+            f'<p><a href="/">← hub</a> · <a href="/o/{urllib.parse.quote(org)}/">{_esc(org)}</a>'
+            f" · {_esc(workspace)}</p>"
+        )
+    elif org:
+        parts.append(f'<p><a href="/">← hub</a> · {_esc(org)}</p>')
+
+    # TOC
+    parts.append('<nav class="toc"><strong>Contents</strong><ul>')
+    if not tree:
+        parts.append("<li><em>No documents registered.</em></li>")
+    for o, wss in sorted(tree.items()):
+        parts.append(f'<li><a href="/o/{urllib.parse.quote(o)}/">{_esc(o)}</a><ul>')
+        for w, ds in sorted(wss.items()):
+            parts.append(
+                f'<li><a href="/o/{urllib.parse.quote(o)}/w/{urllib.parse.quote(w)}/">{_esc(w)}</a>'
+                f" ({len(ds)})<ul>"
+            )
+            for d in sorted(ds, key=lambda x: x["slug"]):
+                live = d.get("status") == "mounted"
+                badge = "LIVE" if live else "PAUSED"
+                href = doc_url(d) if live else "#"
+                cls = "" if live else ' class="disabled"'
+                parts.append(
+                    f'<li><span class="badge {"live" if live else "paused"}">{badge}</span>'
+                    f'<a href="{href}"{cls}>{_esc(d.get("title") or d["slug"])}</a>'
+                    f' — {_esc(d.get("summary") or "")}</li>'
+                )
+            parts.append("</ul></li>")
+        parts.append("</ul></li>")
+    parts.append("</ul></nav>")
+
+    # Detail sections
+    for o, wss in sorted(tree.items()):
+        parts.append(f'<h2 id="org-{_esc(o)}"><a href="/o/{urllib.parse.quote(o)}/">{_esc(o)}</a></h2>')
+        for w, ds in sorted(wss.items()):
+            parts.append(
+                f'<h3 id="ws-{_esc(o)}-{_esc(w)}">'
+                f'<a href="/o/{urllib.parse.quote(o)}/w/{urllib.parse.quote(w)}/">{_esc(w)}</a></h3>'
+            )
+            for d in sorted(ds, key=lambda x: x["slug"]):
+                live = d.get("status") == "mounted"
+                badge = "LIVE" if live else "PAUSED"
+                href = doc_url(d)
+                title = _esc(d.get("title") or d["slug"])
+                link = (
+                    f'<a href="{href}">{title}</a>'
+                    if live
+                    else f'<a class="disabled" href="#">{title}</a> (paused)'
+                )
+                parts.append('<div class="doc">')
+                parts.append(
+                    f'<div><span class="badge {"live" if live else "paused"}">{badge}</span>{link}</div>'
+                )
+                parts.append(f'<p class="summary">{_esc(d.get("summary") or "No summary.")}</p>')
+                parts.append(
+                    f'<p class="meta"><code>{_esc(d["id"])}</code> · {_esc(d.get("path", ""))}</p>'
+                )
+                parts.append(_doc_actions_html(d))
+                parts.append("</div>")
+
+    parts.append(
+        """
+<script>
+(function () {
+  const toast = document.getElementById('toast');
+  function showToast(msg) {
+    toast.textContent = msg;
+    toast.classList.add('show');
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => toast.classList.remove('show'), 2200);
+  }
+  async function api(action, body) {
+    const res = await fetch('/api/' + action, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+    return data;
+  }
+  document.addEventListener('click', async (ev) => {
+    const btn = ev.target.closest('[data-action]');
+    if (!btn) return;
+    const row = btn.closest('.actions');
+    if (!row) return;
+    const action = btn.getAttribute('data-action');
+    const payload = {
+      org: row.getAttribute('data-org'),
+      workspace: row.getAttribute('data-workspace'),
+      slug: row.getAttribute('data-slug'),
+    };
+    try {
+      if (action === 'copy') {
+        const cmd = btn.getAttribute('data-cmd') || '';
+        await navigator.clipboard.writeText(cmd);
+        showToast('Copied: ' + cmd);
+        return;
+      }
+      if (action === 'rm') {
+        if (!confirm('Remove ' + payload.org + '/' + payload.workspace + '/' + payload.slug + ' from the registry?')) {
+          return;
+        }
+      }
+      btn.disabled = true;
+      await api(action, payload);
+      location.reload();
+    } catch (err) {
+      btn.disabled = false;
+      showToast(String(err.message || err));
+    }
+  });
+})();
+</script>
+</main></body></html>
+"""
+    )
+    return "\n".join(parts)
+
+
+def _esc(s: str) -> str:
+    return (
+        s.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+
+
+def render_markdown_page(title: str, source: str, *, raw_href: str) -> str:
+    """HTML shell that renders Markdown with vendored marked.js."""
+    # Escape < so a </script> inside the markdown cannot break out of the JSON script tag.
+    payload = json.dumps(source, ensure_ascii=False).replace("<", "\\u003c")
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{_esc(title)}</title>
+  <style>
+    :root {{
+      --bg:#0f1419; --fg:#e7ecf1; --muted:#8b98a5; --card:#1a2332; --line:#2a3544;
+      --accent:#6cb6ff; --code-bg:#121820; --quote:#2a3544;
+    }}
+    body {{ margin:0; font:16px/1.55 system-ui,sans-serif; background:var(--bg); color:var(--fg); }}
+    header {{
+      position:sticky; top:0; z-index:5; display:flex; flex-wrap:wrap; gap:.75rem; align-items:center;
+      justify-content:space-between; padding:.7rem 1.25rem; border-bottom:1px solid var(--line);
+      background:rgba(15,20,25,.92); backdrop-filter:blur(8px);
+    }}
+    header a {{ color:var(--accent); text-decoration:none; font-size:.9rem; }}
+    header a:hover {{ text-decoration:underline; }}
+    header .meta {{ color:var(--muted); font-size:.85rem; }}
+    main {{ max-width:48rem; margin:0 auto; padding:1.5rem 1.25rem 4rem; }}
+    .md h1,.md h2,.md h3,.md h4 {{ line-height:1.25; margin:1.4rem 0 .6rem; }}
+    .md h1 {{ font-size:1.85rem; border-bottom:1px solid var(--line); padding-bottom:.35rem; }}
+    .md h2 {{ font-size:1.4rem; }}
+    .md h3 {{ font-size:1.15rem; color:#c5d0db; }}
+    .md p,.md ul,.md ol,.md pre,.md blockquote,.md table {{ margin:0 0 1rem; }}
+    .md a {{ color:var(--accent); }}
+    .md code {{ font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:.9em;
+      background:var(--code-bg); padding:.1rem .35rem; border-radius:4px; }}
+    .md pre {{ background:var(--code-bg); border:1px solid var(--line); border-radius:8px;
+      padding:1rem; overflow:auto; }}
+    .md pre code {{ background:none; padding:0; }}
+    .md blockquote {{ border-left:3px solid var(--quote); margin-left:0; padding:.2rem 0 .2rem 1rem; color:var(--muted); }}
+    .md table {{ border-collapse:collapse; width:100%; display:block; overflow:auto; }}
+    .md th,.md td {{ border:1px solid var(--line); padding:.4rem .55rem; text-align:left; }}
+    .md th {{ background:var(--card); }}
+    .md hr {{ border:0; border-top:1px solid var(--line); margin:1.5rem 0; }}
+    .md img {{ max-width:100%; }}
+    .err {{ color:#f07178; }}
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <a href="/">← hub</a>
+      <span class="meta"> · {_esc(title)}</span>
+    </div>
+    <a href="{_esc(raw_href)}">View raw</a>
+  </header>
+  <main>
+    <article id="content" class="md">Loading…</article>
+  </main>
+  <script type="application/json" id="md-src">{payload}</script>
+  <script src="/_dochub/marked.min.js"></script>
+  <script>
+    (function () {{
+      var el = document.getElementById('content');
+      try {{
+        var src = JSON.parse(document.getElementById('md-src').textContent);
+        if (typeof marked === 'undefined' || !marked.parse) {{
+          el.innerHTML = '<p class="err">Markdown renderer failed to load.</p><pre></pre>';
+          el.querySelector('pre').textContent = src;
+          return;
+        }}
+        marked.setOptions({{ gfm: true, breaks: false }});
+        el.innerHTML = marked.parse(src);
+      }} catch (e) {{
+        el.innerHTML = '<p class="err">Could not render markdown.</p>';
+      }}
+    }})();
+  </script>
+</body>
+</html>
+"""
+
+
+def lookup_doc(reg: dict[str, Any], org: str, workspace: str, slug: str) -> dict[str, Any] | None:
+    found = find_docs(reg, org=org, workspace=workspace, slug=slug)
+    return found[0] if found else None
+
+
+class DochubHandler(BaseHTTPRequestHandler):
+    server_version = "dochub/1.0"
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        sys.stderr.write("%s - %s\n" % (self.log_date_time_string(), fmt % args))
+
+    def _send(self, code: int, body: bytes, content_type: str) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_html(self, code: int, html: str) -> None:
+        self._send(code, html.encode("utf-8"), "text/html; charset=utf-8")
+
+    def _send_json(self, code: int, obj: Any) -> None:
+        body = json.dumps(obj, indent=2).encode("utf-8") + b"\n"
+        self._send(code, body, "application/json; charset=utf-8")
+
+    def _read_json_body(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length <= 0:
+            return {}
+        if length > 65536:
+            raise ValueError("body too large")
+        raw = self.rfile.read(length)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as e:
+            raise ValueError(f"invalid JSON: {e}") from e
+        if not isinstance(data, dict):
+            raise ValueError("JSON body must be an object")
+        return data
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "http://127.0.0.1:8747")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_POST(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        path = urllib.parse.unquote(parsed.path).rstrip("/")
+        try:
+            body = self._read_json_body()
+        except ValueError as e:
+            self._send_json(400, {"ok": False, "error": str(e)})
+            return
+
+        org = (body.get("org") or "").strip() or None
+        workspace = (body.get("workspace") or "").strip() or None
+        slug = (body.get("slug") or "").strip() or None
+        all_docs = bool(body.get("all"))
+
+        if path == "/api/pause":
+            if not all_docs and not (org or workspace or slug):
+                self._send_json(400, {"ok": False, "error": "need org/workspace/slug or all"})
+                return
+            reg = load_registry()
+            changed = set_status(
+                reg, "paused", org=org, workspace=workspace, slug=slug, all_docs=all_docs
+            )
+            save_registry(reg)
+            self._send_json(200, {"ok": True, "action": "pause", "count": len(changed),
+                                  "ids": [d["id"] for d in changed]})
+            return
+
+        if path == "/api/resume":
+            if not all_docs and not (org or workspace or slug):
+                self._send_json(400, {"ok": False, "error": "need org/workspace/slug or all"})
+                return
+            reg = load_registry()
+            changed = set_status(
+                reg, "mounted", org=org, workspace=workspace, slug=slug, all_docs=all_docs
+            )
+            save_registry(reg)
+            self._send_json(200, {"ok": True, "action": "resume", "count": len(changed),
+                                  "ids": [d["id"] for d in changed]})
+            return
+
+        if path == "/api/rm":
+            if not all_docs and not (org and workspace and slug):
+                # Prefer precise remove from the UI (full id). Allow filters via CLI only.
+                if not (org or workspace or slug):
+                    self._send_json(400, {"ok": False, "error": "need org+workspace+slug or all"})
+                    return
+            reg = load_registry()
+            removed = remove_docs(
+                reg, org=org, workspace=workspace, slug=slug, all_docs=all_docs
+            )
+            save_registry(reg)
+            self._send_json(200, {"ok": True, "action": "rm", "count": len(removed),
+                                  "ids": [d["id"] for d in removed]})
+            return
+
+        self._send_json(404, {"ok": False, "error": "unknown API route"})
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        path = urllib.parse.unquote(parsed.path)
+        query = urllib.parse.parse_qs(parsed.query)
+        want_raw = (query.get("raw") or ["0"])[0] in ("1", "true", "yes")
+        reg = load_registry()
+
+        if path in ("/", "/index.html"):
+            self._send_html(200, render_hub(reg))
+            return
+
+        if path in ("/_dochub/marked.min.js", "/_dochub/marked.min.js/"):
+            marked = marked_js_path()
+            if not marked:
+                self._send_html(404, "<h1>marked.js missing</h1>")
+                return
+            try:
+                data = marked.read_bytes()
+            except OSError as e:
+                self._send_html(500, f"<h1>Read error</h1><p>{_esc(str(e))}</p>")
+                return
+            self._send(200, data, "application/javascript; charset=utf-8")
+            return
+
+        if path == "/api" or path == "/api/":
+            docs = reg.get("docs", [])
+            self._send_json(200, {
+                "hub": HUB_URL,
+                "running": True,
+                "count": len(docs),
+                "docs": [{**d, "url": doc_url(d), "live": d.get("status") == "mounted"} for d in docs],
+            })
+            return
+
+        # /o/<org>/ and /o/<org>/w/<workspace>/
+        parts = [p for p in path.split("/") if p]
+        if len(parts) >= 1 and parts[0] == "o":
+            if len(parts) == 2:
+                self._send_html(200, render_hub(reg, org=parts[1]))
+                return
+            if len(parts) == 4 and parts[2] == "w":
+                self._send_html(200, render_hub(reg, org=parts[1], workspace=parts[3]))
+                return
+            if len(parts) == 3 and parts[2] == "w":
+                self._send_html(404, "<h1>Not found</h1>")
+                return
+
+        # /d/<org>/<workspace>/<slug>/...
+        if len(parts) >= 4 and parts[0] == "d":
+            org, workspace, slug = parts[1], parts[2], parts[3]
+            doc = lookup_doc(reg, org, workspace, slug)
+            if not doc:
+                self._send_html(
+                    404,
+                    "<h1>Unknown document</h1><p>"
+                    + _esc(f"{org}/{workspace}/{slug}")
+                    + "</p>",
+                )
+                return
+            if doc.get("status") != "mounted":
+                self._send_html(
+                    503,
+                    "<h1>Paused</h1>"
+                    f"<p>{_esc(doc.get('title') or doc['id'])} is registered but not mounted.</p>"
+                    f"<p><a href=\"/\">Back to hub</a></p>",
+                )
+                return
+            root = Path(doc["path"])
+            if not root.exists():
+                self._send_html(404, f"<h1>Missing path</h1><p>{_esc(str(root))}</p>")
+                return
+
+            rel_parts = parts[4:]
+            if root.is_file():
+                # Single-file registration: only serve that file at index
+                if not rel_parts or rel_parts == ["index.html"]:
+                    self._serve_file(root, want_raw=want_raw)
+                    return
+                self._send_html(404, "<h1>Not found</h1>")
+                return
+
+            # Directory
+            if not rel_parts:
+                # redirect to trailing slash index
+                for name in ("index.html", "index.htm", "README.md", "readme.md"):
+                    candidate = root / name
+                    if candidate.is_file():
+                        self._serve_file(candidate, want_raw=want_raw)
+                        return
+                if not path.endswith("/"):
+                    self._redirect_slash(path)
+                    return
+                self._send_listing(root)
+                return
+
+            rel = "/".join(rel_parts)
+            target = _safe_under(root, rel)
+            if target is None:
+                self._send_html(403, "<h1>Forbidden</h1>")
+                return
+            if target.is_dir():
+                # Relative links inside a folder need the trailing slash.
+                if not path.endswith("/"):
+                    self._redirect_slash(path)
+                    return
+                for name in ("index.html", "index.htm", "README.md", "readme.md"):
+                    idx = target / name
+                    if idx.is_file():
+                        self._serve_file(idx, want_raw=want_raw)
+                        return
+                self._send_listing(target)
+                return
+            if not target.is_file():
+                self._send_html(404, "<h1>Not found</h1>")
+                return
+            self._serve_file(target, want_raw=want_raw)
+            return
+
+        self._send_html(404, "<h1>Not found</h1><p><a href=\"/\">Hub</a></p>")
+
+    def _redirect_slash(self, path: str) -> None:
+        self.send_response(301)
+        self.send_header("Location", urllib.parse.quote(path + "/"))
+        self.end_headers()
+
+    def _send_listing(self, folder: Path) -> None:
+        """Simple folder listing; folders end in / so relative links keep working."""
+        listing = [f"<h1>Index of {_esc(folder.name)}</h1><ul>", '<li><a href="../">../</a></li>']
+        try:
+            for child in sorted(folder.iterdir()):
+                if child.name.startswith("."):
+                    continue
+                slash = "/" if child.is_dir() else ""
+                listing.append(
+                    f'<li><a href="{urllib.parse.quote(child.name)}{slash}">{_esc(child.name)}{slash}</a></li>'
+                )
+        except OSError as e:
+            self._send_html(500, f"<h1>Error</h1><p>{_esc(str(e))}</p>")
+            return
+        listing.append("</ul>")
+        self._send_html(200, "\n".join(listing))
+
+    def _serve_file(self, path: Path, *, want_raw: bool = False) -> None:
+        is_md = path.suffix.lower() in {".md", ".markdown"}
+        try:
+            data = path.read_bytes()
+        except OSError as e:
+            self._send_html(500, f"<h1>Read error</h1><p>{_esc(str(e))}</p>")
+            return
+
+        if is_md and not want_raw:
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                text = data.decode("utf-8", errors="replace")
+            html = render_markdown_page(path.name, text, raw_href="?raw=1")
+            self._send_html(200, html)
+            return
+
+        ctype, _ = mimetypes.guess_type(str(path))
+        if ctype is None:
+            ctype = "application/octet-stream"
+        if is_md:
+            ctype = "text/plain; charset=utf-8"
+        if path.suffix.lower() in {".html", ".htm"} and "charset" not in (ctype or ""):
+            ctype = "text/html; charset=utf-8"
+        self._send(200, data, ctype)
+
+
+def cmd_serve(_: argparse.Namespace) -> int:
+    _ensure_data_dir()
+    # Remount policy: keep status=mounted entries as-is (already in registry)
+    ThreadingHTTPServer.allow_reuse_address = True
+    server = ThreadingHTTPServer((HOST, PORT), DochubHandler)
+    PID_PATH.write_text(str(os.getpid()) + "\n", encoding="utf-8")
+
+    def _shutdown(signum: int, _frame: Any) -> None:
+        sys.stderr.write(f"dochub received signal {signum}, shutting down\n")
+        # shutdown() must not run on the serve_forever thread (systemd SIGTERM).
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+    sys.stderr.write(f"dochub listening on {HUB_URL}\n")
+    try:
+        server.serve_forever(poll_interval=0.5)
+    finally:
+        server.server_close()
+        if PID_PATH.exists():
+            try:
+                if int(PID_PATH.read_text().strip()) == os.getpid():
+                    PID_PATH.unlink(missing_ok=True)
+            except (ValueError, OSError):
+                PID_PATH.unlink(missing_ok=True)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# argparse
+# ---------------------------------------------------------------------------
+
+def cmd_version(_: argparse.Namespace) -> int:
+    print(f"dochub {__version__}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="dochub",
+        description="Local document hub on 127.0.0.1:8747 (terminal-agnostic)",
+    )
+    p.add_argument("-V", "--version", action="version", version=f"dochub {__version__}")
+    sub = p.add_subparsers(dest="command", required=True)
+    sub.add_parser("version", help="Print version").set_defaults(func=cmd_version)
+
+    sub.add_parser("up", help="Start the daemon if it is not running").set_defaults(func=cmd_up)
+    sub.add_parser("down", help="Stop the daemon").set_defaults(func=cmd_down)
+    sub.add_parser("open", help="Print the hub URL").set_defaults(func=cmd_open)
+    sub.add_parser("_serve", help=argparse.SUPPRESS).set_defaults(func=cmd_serve)
+
+    add = sub.add_parser("add", help="Register a document")
+    add.add_argument("--org", required=True)
+    add.add_argument("--workspace", required=True)
+    add.add_argument("--slug", required=True)
+    add.add_argument("--path", required=True, help="File or directory to serve")
+    add.add_argument("--title", default="")
+    add.add_argument("--summary", default="")
+    add.add_argument("--kind", default="auto", choices=["auto", "html", "md", "dir", "file"])
+    add.add_argument("--session-hint", default="")
+    add.add_argument("--mount", action="store_true", help="Serve immediately (default off unless set)")
+    add.set_defaults(func=cmd_add)
+
+    for name, help_text, fn in (
+        ("pause", "Unmount documents; keep registry entries", cmd_pause),
+        ("resume", "Remount documents", cmd_resume),
+        ("rm", "Remove registry entries", cmd_rm),
+    ):
+        sp = sub.add_parser(name, help=help_text)
+        sp.add_argument("--org", default="")
+        sp.add_argument("--workspace", default="")
+        sp.add_argument("--slug", default="")
+        sp.add_argument("--all", action="store_true", help="Apply to every document")
+        if name == "rm":
+            sp.add_argument(
+                "--delete-files",
+                action="store_true",
+                help="Delete files only if under ~/.local/share/dochub/files/",
+            )
+        sp.set_defaults(func=fn)
+
+    st = sub.add_parser("status", help="Show hub and document status")
+    st.add_argument("--org", default="")
+    st.add_argument("--workspace", default="")
+    st.add_argument("--slug", default="")
+    st.add_argument("--json", action="store_true")
+    st.set_defaults(func=cmd_status)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

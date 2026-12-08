@@ -1,0 +1,13 @@
+[Unit]
+Description=dochub local document hub (127.0.0.1:8747)
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/dochub _serve
+Restart=on-failure
+RestartSec=2
+Environment=DOCHUB_DATA=%h/.local/share/dochub
+
+[Install]
+WantedBy=default.target
