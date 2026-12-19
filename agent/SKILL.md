@@ -11,6 +11,10 @@ description: >
 
 Read and follow [rules/dochub.md](rules/dochub.md).
 
+The user can select text on a served page and comment on it. When they say they left comments, run
+`dochub comments list --org … --workspace … --slug …` (`--json` for all fields), make the changes,
+then run `dochub comments resolve <id>` for each one you handled.
+
 After writing durable HTML/MD files:
 
 1. `dochub up`
