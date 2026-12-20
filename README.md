@@ -104,11 +104,45 @@ listen for keys; the side sheet has a switch per doc.
 Comments live in `~/.local/share/dochub/comments/<org>/<workspace>/<slug>.json`; your documents are
 never edited. `dochub rm` keeps them. Anchor check: `node tests/comments-anchor.test.js`.
 
+## Public host
+
+Two environment settings let a container or a tunnel serve documents to other people. Both are
+unset by default, and then dochub behaves as described above.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `DOCHUB_BIND` | `127.0.0.1` | IPv4 address to listen on. A container needs `0.0.0.0`. |
+| `DOCHUB_PUBLIC_HOST` | unset | Public host name, without scheme or port, for example `docs.example.com`. |
+
+```bash
+DOCHUB_BIND=0.0.0.0 DOCHUB_PUBLIC_HOST=docs.example.com dochub up
+```
+
+With `DOCHUB_PUBLIC_HOST` set, the `Host` header decides what a request can see. `X-Forwarded-*`
+headers are ignored.
+
+| Host header | Answer |
+|---|---|
+| `127.0.0.1:<port>` or `localhost:<port>` | The full hub |
+| The public name, with or without a port | `GET` and `HEAD` for live documents under `/d/…` and for the Markdown script; 404 for the rest |
+| Anything else, or none | 403 |
+
+Public pages have no dochub bar, comments, hub links or file paths, and every response carries
+`X-Robots-Tag: noindex`. Archived documents, plans, recaps and names that start with a dot give 404.
+
+There is no login. **Every live document in the registry is public to anyone who has its URL**, with
+every file in its folder, so give a public server its own `DOCHUB_DATA` with only the documents to
+publish. Document contents are served as they are: dochub does not remove paths written in them.
+
+The `Host` header is chosen by the client. Anyone who can connect to the port directly can send
+`Host: localhost:<port>` and get the full hub, including delete. Never set `DOCHUB_BIND=0.0.0.0`
+without `DOCHUB_PUBLIC_HOST`, and let only the tunnel or proxy reach the port.
+
 ## What it does not do
 
 - Track agents, panes, or project dev servers
 - Sync across machines
-- Bind outside localhost
+- Bind outside localhost, unless you set `DOCHUB_BIND`
 - Replace Agent-Native Plan’s own local bridge
 
 ## Source vs build
