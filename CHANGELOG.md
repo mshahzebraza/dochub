@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Public-host mode:** set `DOCHUB_PUBLIC_HOST` to serve documents on a public name, for example through a tunnel. That name gets read-only document pages and nothing else: no hub, API, comments, file paths, dotfiles, or plan/recap and archived documents. Any host name that is neither public nor local gets 403. Unset by default, with no change in behavior.
+- `DOCHUB_BIND` sets the listen address (default `127.0.0.1`), for example `0.0.0.0` in a container.
+- Check: `python3 tests/test_public_host.py`.
+
 ## 0.4.0 — 2026-12-13
 
 - **Agent-Native Plan / Recap (catalog launcher):** register folders with `plan.mdx`; auto kind `plan`/`recap`; hub badge + **Open** starts `plan local serve` and opens the Plan viewer URL.
