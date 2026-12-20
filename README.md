@@ -1,7 +1,7 @@
 # dochub
 
 **One localhost hub for local HTML and Markdown artifacts.**  
-Fixed port. Durable registry. Pause without losing entries. Agents stop inventing random ports.
+Fixed port. Durable registry. Archive without losing entries. Agents stop inventing random ports.
 
 ```text
 http://127.0.0.1:8747/
@@ -12,11 +12,11 @@ Not a SaaS. Not a process/agent monitor. A personal CLI + daemon you run on your
 ### Screenshots
 
 <p align="center">
-  <img src="docs/screenshots/hub.png" alt="dochub hub index with LIVE and PAUSED docs" width="820" />
+  <img src="docs/screenshots/hub.png" alt="dochub hub with Active and Archived tabs" width="820" />
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/workspace.png" alt="Workspace view with Pause Resume Remove actions" width="820" />
+  <img src="docs/screenshots/workspace.png" alt="Workspace view with Archive Restore Delete actions" width="820" />
 </p>
 
 <p align="center">
@@ -27,7 +27,7 @@ Not a SaaS. Not a process/agent monitor. A personal CLI + daemon you run on your
 
 AI coding sessions keep spawning `python3 -m http.server 87xx` for every review page. You forget which pane owns which port. Switching projects kills the wrong server or leaves orphans.
 
-dochub keeps one hub. Documents stay registered when you pause a workspace and come back later at the **same URL**.
+dochub keeps one hub. Archive hides a card from Active; restore brings it back at the **same URL**.
 
 ## Install
 
@@ -67,18 +67,21 @@ Then hand you `http://127.0.0.1:8747/d/<org>/<ws>/<slug>/`.
 dochub version
 dochub up | down | open
 dochub add --org O --workspace W --slug S --path PATH [--title T] [--summary S] [--mount]
-dochub pause [--org O] [--workspace W] [--slug S]   # no args = all
-dochub resume […]
+dochub archive [--org O] [--workspace W] [--slug S] | --all
+dochub restore […]
 dochub rm --org O --workspace W --slug S | --all [--delete-files]
 dochub status [--json]
 ```
 
-Pause ≠ delete. Remove drops the registry entry. `--delete-files` only deletes under `~/.local/share/dochub/files/`.
+`pause` / `resume` remain as deprecated aliases for archive / restore.
+
+Archive hides the card (recoverable). Remove drops the registry entry. `--delete-files` only deletes under `~/.local/share/dochub/files/`.
 
 ## Hub UI
 
-- Index by org → workspace → doc, with summary and LIVE/PAUSED
-- Buttons: Open, Pause/Resume, Remove (API), Copy cmd (for pasting into an AI session)
+- Tabs: **Active** (live) and **Archived**
+- Active row: Open, Copy path, Archive
+- Archived row: Restore, Copy path, Delete forever
 - Markdown renders in-browser; `?raw=1` for plain text
 
 ## What it does not do

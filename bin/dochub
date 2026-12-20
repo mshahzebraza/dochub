@@ -13,6 +13,9 @@ import argparse
 import json
 import mimetypes
 import os
+import re
+import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -25,7 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-__version__ = "0.1.1"
+__version__ = "0.4.0"
 
 HOST = "127.0.0.1"
 PORT = 8747
@@ -74,6 +77,20 @@ def load_registry() -> dict[str, Any]:
         return {"version": 1, "docs": []}
     if not isinstance(data, dict) or "docs" not in data:
         return {"version": 1, "docs": []}
+    # v0.3: pause removed — old paused cards become live on Active.
+    migrated = False
+    for d in data.get("docs", []):
+        if not isinstance(d, dict):
+            continue
+        if d.get("status") == "paused":
+            d["status"] = "mounted"
+            d["updated_at"] = _now()
+            migrated = True
+        if d.get("prior_status") == "paused":
+            d["prior_status"] = "mounted"
+            migrated = True
+    if migrated:
+        save_registry(data)
     return data
 
 
@@ -167,14 +184,414 @@ def set_status(
                 continue
             if slug and d.get("slug") != slug:
                 continue
+        # Never overwrite archived via generic set_status; use restore/archive.
+        if d.get("status") == "archived" and status == "mounted":
+            continue
         d["status"] = status
         d["updated_at"] = _now()
         changed.append(d)
     return changed
 
 
+def archive_docs(
+    reg: dict[str, Any],
+    *,
+    org: str | None = None,
+    workspace: str | None = None,
+    slug: str | None = None,
+    all_docs: bool = False,
+) -> list[dict[str, Any]]:
+    """Soft-remove: keep the card, hide it from Active, block the URL."""
+    apply_all = all_docs or not (org or workspace or slug)
+    changed = []
+    for d in reg.get("docs", []):
+        if not apply_all:
+            if org and d.get("org") != org:
+                continue
+            if workspace and d.get("workspace") != workspace:
+                continue
+            if slug and d.get("slug") != slug:
+                continue
+        if d.get("status") == "archived":
+            continue
+        d["status"] = "archived"
+        d["archived_at"] = _now()
+        d["updated_at"] = d["archived_at"]
+        d.pop("prior_status", None)
+        changed.append(d)
+    return changed
+
+
+def restore_docs(
+    reg: dict[str, Any],
+    *,
+    org: str | None = None,
+    workspace: str | None = None,
+    slug: str | None = None,
+    all_docs: bool = False,
+) -> list[dict[str, Any]]:
+    """Bring archived cards back to Active as live (mounted)."""
+    apply_all = all_docs or not (org or workspace or slug)
+    changed = []
+    for d in reg.get("docs", []):
+        if d.get("status") != "archived":
+            continue
+        if not apply_all:
+            if org and d.get("org") != org:
+                continue
+            if workspace and d.get("workspace") != workspace:
+                continue
+            if slug and d.get("slug") != slug:
+                continue
+        d["status"] = "mounted"
+        d.pop("archived_at", None)
+        d.pop("prior_status", None)
+        d["updated_at"] = _now()
+        changed.append(d)
+    return changed
+
+
+def delete_registered_files(docs: list[dict[str, Any]]) -> list[str]:
+    """Delete paths only under ~/.local/share/dochub/files/. Returns deleted paths."""
+    deleted: list[str] = []
+    files_root = (DATA_DIR / "files").resolve()
+    for d in docs:
+        p = Path(d.get("path") or "")
+        try:
+            rp = p.resolve()
+            if files_root not in rp.parents and rp != files_root:
+                continue
+            if rp.is_file():
+                rp.unlink(missing_ok=True)
+                deleted.append(str(rp))
+            elif rp.is_dir():
+                import shutil
+
+                shutil.rmtree(rp, ignore_errors=True)
+                deleted.append(str(rp))
+        except OSError:
+            continue
+    return deleted
+
+
 def doc_url(doc: dict[str, Any]) -> str:
     return f"http://{HOST}:{PORT}/d/{doc['org']}/{doc['workspace']}/{doc['slug']}/"
+
+
+# ---------------------------------------------------------------------------
+# Agent-Native Plan / Recap (catalog + bridge launcher — option A)
+# ---------------------------------------------------------------------------
+
+BRIDGES_DIR = DATA_DIR / "bridges"
+BRIDGES_INDEX = DATA_DIR / "plan-bridges.json"
+PLAN_PORT_MIN = 18750
+PLAN_PORT_MAX = 18849
+_PLAN_KIND_RE = re.compile(r"""^\s*kind:\s*["']?(\w+)""", re.IGNORECASE | re.MULTILINE)
+
+
+def _find_npx_bundle() -> tuple[str, str] | None:
+    """Return (npx_executable, node_bin_dir). node must be on PATH for npx's shebang."""
+    home = Path.home()
+    bins = sorted(home.glob(".nvm/versions/node/*/bin"))
+    if bins:
+        node_bin = bins[-1]
+        npx = node_bin / "npx"
+        if npx.is_file():
+            return str(npx), str(node_bin)
+    found = shutil.which("npx")
+    if found:
+        return found, str(Path(found).resolve().parent)
+    return None
+
+
+def agent_native_argv() -> list[str]:
+    raw = os.environ.get("DOCHUB_AGENT_NATIVE_CMD", "").strip()
+    if raw:
+        return shlex.split(raw)
+    bundle = _find_npx_bundle()
+    if bundle:
+        return [bundle[0], "-y", "@agent-native/core@latest"]
+    return ["npx", "-y", "@agent-native/core@latest"]
+
+
+def _bridge_env() -> dict[str, str]:
+    """systemd often has no nvm on PATH — prepend the real node bin directory."""
+    env = os.environ.copy()
+    bundle = _find_npx_bundle()
+    if bundle:
+        node_bin = bundle[1]
+        path = env.get("PATH", "")
+        parts = path.split(":") if path else []
+        if node_bin not in parts:
+            env["PATH"] = node_bin + (":" + path if path else "")
+    return env
+
+
+def is_plan_kind(kind: str | None) -> bool:
+    return (kind or "") in ("plan", "recap")
+
+
+def infer_plan_mdx_kind(plan_mdx: Path) -> str:
+    try:
+        head = plan_mdx.read_text(encoding="utf-8", errors="replace")[:12000]
+    except OSError:
+        return "plan"
+    m = _PLAN_KIND_RE.search(head)
+    if m and m.group(1).lower() == "recap":
+        return "recap"
+    return "plan"
+
+
+def resolve_plan_kind(doc: dict[str, Any], root: Path | None = None) -> str | None:
+    kind = doc.get("kind") or ""
+    if is_plan_kind(kind):
+        return kind
+    base = root if root is not None else Path(doc.get("path") or "")
+    if base.is_dir() and (base / "plan.mdx").is_file():
+        return infer_plan_mdx_kind(base / "plan.mdx")
+    return None
+
+
+def _bridge_safe_id(doc_id: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9._-]+", "_", doc_id)
+
+
+def _pid_alive(pid: int | None) -> bool:
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def _port_available(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind((HOST, port))
+        except OSError:
+            return False
+    return True
+
+
+def _pick_plan_port(doc_id: str) -> int:
+    base = PLAN_PORT_MIN + (hash(doc_id) % (PLAN_PORT_MAX - PLAN_PORT_MIN + 1))
+    for port in range(base, PLAN_PORT_MAX + 1):
+        if _port_available(port):
+            return port
+    for port in range(PLAN_PORT_MIN, base):
+        if _port_available(port):
+            return port
+    raise RuntimeError("no free localhost port for plan bridge")
+
+
+def load_plan_bridges() -> dict[str, Any]:
+    _ensure_data_dir()
+    BRIDGES_DIR.mkdir(parents=True, exist_ok=True)
+    if not BRIDGES_INDEX.exists():
+        return {"bridges": {}}
+    try:
+        data = json.loads(BRIDGES_INDEX.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {"bridges": {}}
+    if not isinstance(data, dict):
+        return {"bridges": {}}
+    bridges = data.get("bridges")
+    if not isinstance(bridges, dict):
+        return {"bridges": {}}
+    return {"bridges": bridges}
+
+
+def save_plan_bridges(data: dict[str, Any]) -> None:
+    _ensure_data_dir()
+    BRIDGES_DIR.mkdir(parents=True, exist_ok=True)
+    BRIDGES_INDEX.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def stop_plan_bridges() -> None:
+    data = load_plan_bridges()
+    for entry in data.get("bridges", {}).values():
+        if not isinstance(entry, dict):
+            continue
+        pid = entry.get("pid")
+        if isinstance(pid, int) and _pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+    save_plan_bridges({"bridges": {}})
+
+
+def _read_plan_url_file(path: Path) -> str:
+    if not path.is_file():
+        return ""
+    return path.read_text(encoding="utf-8", errors="replace").strip()
+
+
+def open_plan_bridge(doc: dict[str, Any]) -> dict[str, Any]:
+    """Start or reuse agent-native plan local serve for a registered plan folder."""
+    root = Path(doc["path"]).expanduser().resolve()
+    if not root.is_dir():
+        return {"ok": False, "error": f"not a directory: {root}"}
+    plan_mdx = root / "plan.mdx"
+    if not plan_mdx.is_file():
+        return {"ok": False, "error": f"missing plan.mdx in {root}"}
+    plan_kind = resolve_plan_kind(doc, root) or "plan"
+    did = doc.get("id") or doc_id(doc["org"], doc["workspace"], doc["slug"])
+    safe = _bridge_safe_id(did)
+    url_file = BRIDGES_DIR / f"{safe}.plan-url"
+    log_file = BRIDGES_DIR / f"{safe}.log"
+
+    store = load_plan_bridges()
+    bridges: dict[str, Any] = store.setdefault("bridges", {})
+    prev = bridges.get(did)
+    if isinstance(prev, dict) and _pid_alive(prev.get("pid")):
+        url = _read_plan_url_file(Path(prev.get("url_file") or url_file))
+        if url:
+            return {"ok": True, "url": url, "reused": True, "kind": plan_kind}
+
+    port = _pick_plan_port(did)
+    cmd = agent_native_argv() + [
+        "plan",
+        "local",
+        "serve",
+        "--dir",
+        str(root),
+        "--kind",
+        plan_kind,
+        "--port",
+        str(port),
+        "--url-file",
+        str(url_file),
+    ]
+    log = open(log_file, "a", encoding="utf-8")
+    log.write(f"\n--- {_now()} serve {' '.join(cmd)}\n")
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+            env=_bridge_env(),
+        )
+    except OSError as e:
+        log.close()
+        return {"ok": False, "error": f"failed to start bridge: {e}"}
+
+    url = ""
+    deadline = time.time() + 25.0
+    while time.time() < deadline:
+        if proc.poll() is not None and proc.returncode not in (None, 0):
+            log.close()
+            return {
+                "ok": False,
+                "error": f"plan local serve exited ({proc.returncode}); see {log_file}",
+            }
+        url = _read_plan_url_file(url_file)
+        if url:
+            break
+        time.sleep(0.25)
+
+    if not url:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        log.close()
+        return {
+            "ok": False,
+            "error": f"timed out waiting for plan URL; see {log_file}",
+        }
+
+    bridges[did] = {
+        "pid": proc.pid,
+        "port": port,
+        "url_file": str(url_file),
+        "plan_dir": str(root),
+        "kind": plan_kind,
+        "started_at": _now(),
+    }
+    save_plan_bridges(store)
+    log.close()
+    return {"ok": True, "url": url, "reused": False, "kind": plan_kind, "port": port}
+
+
+def render_plan_launcher(doc: dict[str, Any]) -> str:
+    root = Path(doc.get("path") or "")
+    plan_kind = resolve_plan_kind(doc, root) or "plan"
+    label = "Recap" if plan_kind == "recap" else "Plan"
+    title = doc.get("title") or doc.get("slug") or ""
+    hub = "/"
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{_esc(title)} — dochub {label}</title>
+  <style>
+    :root {{ color-scheme: dark; --bg:#0b1018; --fg:#e8eef8; --muted:#8b97a8; --accent:#7eb6ff; --line:#2a3548; }}
+    body {{ margin:0; min-height:100vh; font-family:system-ui,sans-serif; background:var(--bg); color:var(--fg);
+      display:grid; place-items:center; padding:1.5rem; }}
+    .card {{ max-width:32rem; border:1px solid var(--line); border-radius:12px; padding:1.5rem 1.35rem;
+      background:#141b28; }}
+    h1 {{ margin:0 0 .35rem; font-size:1.35rem; }}
+    p {{ margin:0 0 1rem; color:var(--muted); line-height:1.5; }}
+    button,a.btn {{ display:inline-block; margin:.25rem .35rem .25rem 0; padding:.55rem .9rem; border-radius:8px;
+      font:inherit; cursor:pointer; text-decoration:none; border:1px solid var(--line); background:#1a2740; color:var(--accent); }}
+    button:disabled {{ opacity:.5; cursor:wait; }}
+    code {{ font-size:.85em; word-break:break-all; }}
+    #status {{ margin-top:1rem; font-size:.9rem; color:var(--muted); min-height:1.2em; }}
+  </style>
+</head>
+<body>
+  <div class="card" role="main">
+    <p style="margin:0 0 .5rem;font-size:.75rem;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)">Agent-Native · {label}</p>
+    <h1>{_esc(title)}</h1>
+    <p>Opens the interactive Plan viewer via the local bridge (same as <code>plan local serve</code>). MDX stays on disk.</p>
+    <button type="button" id="open-plan">Open {label} viewer</button>
+    <a class="btn" href="{_esc(hub)}">Back to hub</a>
+    <p><code>{_esc(str(root))}</code></p>
+    <div id="status"></div>
+  </div>
+  <script>
+  (function () {{
+    const btn = document.getElementById('open-plan');
+    const status = document.getElementById('status');
+    btn.addEventListener('click', async () => {{
+      btn.disabled = true;
+      status.textContent = 'Starting local bridge…';
+      try {{
+        const res = await fetch('/api/plan/open', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{
+            org: {_json_literal(doc["org"])},
+            workspace: {_json_literal(doc["workspace"])},
+            slug: {_json_literal(doc["slug"])},
+          }}),
+        }});
+        const data = await res.json();
+        if (!data.ok || !data.url) throw new Error(data.error || 'Open failed');
+        status.textContent = data.reused ? 'Reusing bridge — opening…' : 'Bridge ready — opening…';
+        window.open(data.url, '_blank', 'noopener,noreferrer');
+      }} catch (e) {{
+        status.textContent = String(e.message || e);
+      }} finally {{
+        btn.disabled = false;
+      }}
+    }});
+  }})();
+  </script>
+</body>
+</html>"""
+
+
+def _json_literal(s: str) -> str:
+    return json.dumps(s)
 
 
 def validate_slug_part(name: str, label: str) -> str:
@@ -254,6 +671,7 @@ def cmd_down(_: argparse.Namespace) -> int:
             return 1
         print("dochub is not running")
         return 0
+    stop_plan_bridges()
     try:
         os.kill(pid, signal.SIGTERM)
     except OSError as e:
@@ -299,6 +717,8 @@ def cmd_add(args: argparse.Namespace) -> int:
             kind = "md"
         elif path.is_file() and path.suffix.lower() in {".html", ".htm"}:
             kind = "html"
+        elif path.is_dir() and (path / "plan.mdx").is_file():
+            kind = infer_plan_mdx_kind(path / "plan.mdx")
         elif path.is_dir():
             kind = "dir"
         else:
@@ -306,7 +726,8 @@ def cmd_add(args: argparse.Namespace) -> int:
 
     title = args.title or slug.replace("-", " ").replace("_", " ")
     summary = args.summary or ""
-    status = "mounted" if args.mount else "paused"
+    # Active = live. Hide with archive, not a separate pause state.
+    status = "mounted" if args.mount else "archived"
     now = _now()
 
     reg = load_registry()
@@ -335,8 +756,32 @@ def cmd_add(args: argparse.Namespace) -> int:
             return rc
 
     print(doc_url(doc))
-    print(f"status={doc['status']} id={doc['id']}")
+    print(f"status={doc['status']} id={doc['id']} kind={doc['kind']}")
     return 0
+
+
+def cmd_plan_open(args: argparse.Namespace) -> int:
+    org = validate_slug_part(args.org, "org")
+    workspace = validate_slug_part(args.workspace, "workspace")
+    slug = validate_slug_part(args.slug, "slug")
+    reg = load_registry()
+    doc = lookup_doc(reg, org, workspace, slug)
+    if not doc:
+        print(f"unknown document: {org}/{workspace}/{slug}", file=sys.stderr)
+        return 1
+    if doc.get("status") == "archived":
+        print("document is archived; restore it first", file=sys.stderr)
+        return 1
+    result = open_plan_bridge(doc)
+    if args.json:
+        print(json.dumps(result, indent=2))
+    elif result.get("ok"):
+        print(result["url"])
+        if result.get("reused"):
+            print("(reused existing bridge)", file=sys.stderr)
+    else:
+        print(result.get("error") or "plan open failed", file=sys.stderr)
+    return 0 if result.get("ok") else 1
 
 
 def _filter_args(args: argparse.Namespace) -> dict[str, Any]:
@@ -349,33 +794,19 @@ def _filter_args(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def cmd_pause(args: argparse.Namespace) -> int:
-    filt = _filter_args(args)
-    if not filt["all_docs"] and not (filt["org"] or filt["workspace"] or filt["slug"]):
-        filt["all_docs"] = True
-    reg = load_registry()
-    changed = set_status(reg, "paused", **filt)
-    save_registry(reg)
-    print(f"paused {len(changed)} doc(s)")
-    for d in changed:
-        print(f"  {d['id']}")
-    return 0
+    """Deprecated alias for archive (pause/play removed in 0.3)."""
+    print("note: 'pause' now archives; prefer: dochub archive …", file=sys.stderr)
+    return cmd_archive(args)
 
 
 def cmd_resume(args: argparse.Namespace) -> int:
-    filt = _filter_args(args)
-    if not filt["all_docs"] and not (filt["org"] or filt["workspace"] or filt["slug"]):
-        filt["all_docs"] = True
+    """Deprecated alias for restore (pause/play removed in 0.3)."""
+    print("note: 'resume' now restores; prefer: dochub restore …", file=sys.stderr)
     if not (daemon_pid() and port_in_use()):
         rc = cmd_up(argparse.Namespace())
         if rc != 0:
             return rc
-    reg = load_registry()
-    changed = set_status(reg, "mounted", **filt)
-    save_registry(reg)
-    print(f"resumed {len(changed)} doc(s)")
-    for d in changed:
-        print(f"  {doc_url(d)}")
-    return 0
+    return cmd_restore(args)
 
 
 def cmd_rm(args: argparse.Namespace) -> int:
@@ -386,25 +817,42 @@ def cmd_rm(args: argparse.Namespace) -> int:
     reg = load_registry()
     removed = remove_docs(reg, **filt)
     save_registry(reg)
+    deleted_paths: list[str] = []
     if args.delete_files:
-        for d in removed:
-            p = Path(d["path"])
-            # Only delete under dochub files store, never arbitrary project paths
-            try:
-                files_root = (DATA_DIR / "files").resolve()
-                rp = p.resolve()
-                if files_root in rp.parents or rp == files_root:
-                    if rp.is_file():
-                        rp.unlink(missing_ok=True)
-                    elif rp.is_dir():
-                        import shutil
-
-                        shutil.rmtree(rp, ignore_errors=True)
-            except OSError:
-                pass
+        deleted_paths = delete_registered_files(removed)
     print(f"removed {len(removed)} doc(s)")
     for d in removed:
         print(f"  {d['id']}")
+    if deleted_paths:
+        print(f"deleted {len(deleted_paths)} path(s) under dochub files/")
+    return 0
+
+
+def cmd_archive(args: argparse.Namespace) -> int:
+    filt = _filter_args(args)
+    if not filt["all_docs"] and not (filt["org"] or filt["workspace"] or filt["slug"]):
+        print("archive needs --org/--workspace/--slug or --all", file=sys.stderr)
+        return 1
+    reg = load_registry()
+    changed = archive_docs(reg, **filt)
+    save_registry(reg)
+    print(f"archived {len(changed)} doc(s)")
+    for d in changed:
+        print(f"  {d['id']}")
+    return 0
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    filt = _filter_args(args)
+    if not filt["all_docs"] and not (filt["org"] or filt["workspace"] or filt["slug"]):
+        print("restore needs --org/--workspace/--slug or --all", file=sys.stderr)
+        return 1
+    reg = load_registry()
+    changed = restore_docs(reg, **filt)
+    save_registry(reg)
+    print(f"restored {len(changed)} doc(s)")
+    for d in changed:
+        print(f"  {d['id']} → {d.get('status')}")
     return 0
 
 
@@ -467,41 +915,321 @@ def _safe_under(root: Path, rel: str) -> Path | None:
     return candidate
 
 
-def _doc_actions_html(d: dict[str, Any]) -> str:
-    live = d.get("status") == "mounted"
-    org, workspace, slug = d["org"], d["workspace"], d["slug"]
-    cmd_pause = f"dochub pause --org {org} --workspace {workspace} --slug {slug}"
-    cmd_resume = f"dochub resume --org {org} --workspace {workspace} --slug {slug}"
-    cmd_rm = f"dochub rm --org {org} --workspace {workspace} --slug {slug}"
-    toggle_label = "Pause" if live else "Resume"
-    toggle_action = "pause" if live else "resume"
-    toggle_cmd = cmd_pause if live else cmd_resume
-    open_href = doc_url(d) if live else "#"
-    open_cls = ' class="btn"' if live else ' class="btn disabled"'
-    open_attrs = "" if live else ' aria-disabled="true"'
-    return (
-        f'<div class="actions" data-org="{_esc(org)}" data-workspace="{_esc(workspace)}" '
-        f'data-slug="{_esc(slug)}">'
-        f'<a{open_cls} href="{open_href}"{open_attrs}>Open</a>'
-        f'<button type="button" class="btn" data-action="{toggle_action}">{toggle_label}</button>'
-        f'<button type="button" class="btn danger" data-action="rm">Remove</button>'
-        f'<button type="button" class="btn ghost" data-action="copy" '
-        f'data-cmd="{_esc(toggle_cmd)}" title="Copy CLI for an AI session">Copy cmd</button>'
-        f'<button type="button" class="btn ghost" data-action="copy" '
-        f'data-cmd="{_esc(cmd_rm)}" title="Copy remove command">Copy rm</button>'
-        f"</div>"
+# Lucide icons (MIT) — inline SVGs so the hub stays offline-friendly.
+# Same icon set ShadCN UI uses; keep strokes lean at 16px.
+_LUCIDE: dict[str, str] = {
+    "chevron-right": (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" '
+        'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" '
+        'stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>'
+    ),
+    "external-link": (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" '
+        'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" '
+        'stroke-linejoin="round" aria-hidden="true">'
+        '<path d="M15 3h6v6"/><path d="M10 14 21 3"/>'
+        '<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>'
+    ),
+    "pause": (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" '
+        'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" '
+        'stroke-linejoin="round" aria-hidden="true">'
+        '<rect width="4" height="16" x="6" y="4" rx="1"/>'
+        '<rect width="4" height="16" x="14" y="4" rx="1"/></svg>'
+    ),
+    "play": (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" '
+        'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" '
+        'stroke-linejoin="round" aria-hidden="true">'
+        '<path d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z"/></svg>'
+    ),
+    "copy": (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" '
+        'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" '
+        'stroke-linejoin="round" aria-hidden="true">'
+        '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/>'
+        '<path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>'
+    ),
+    "trash": (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" '
+        'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" '
+        'stroke-linejoin="round" aria-hidden="true">'
+        '<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/>'
+        '<path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>'
+    ),
+    "terminal": (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" '
+        'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" '
+        'stroke-linejoin="round" aria-hidden="true">'
+        '<path d="M12 19h8"/><path d="m4 17 6-6-6-6"/></svg>'
+    ),
+    "file-x": (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" '
+        'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" '
+        'stroke-linejoin="round" aria-hidden="true">'
+        '<path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/>'
+        '<path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="m14.5 12.5-5 5"/><path d="m9.5 12.5 5 5"/></svg>'
+    ),
+    "folder": (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" '
+        'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" '
+        'stroke-linejoin="round" aria-hidden="true">'
+        '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>'
+    ),
+    "folder-open": (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" '
+        'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" '
+        'stroke-linejoin="round" aria-hidden="true">'
+        '<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/></svg>'
+    ),
+    "search": (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" '
+        'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" '
+        'stroke-linejoin="round" aria-hidden="true">'
+        '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>'
+    ),
+    "fold-vertical": (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" '
+        'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" '
+        'stroke-linejoin="round" aria-hidden="true">'
+        '<path d="M12 22v-6"/><path d="M12 8V2"/><path d="M4 12H2"/>'
+        '<path d="M10 12H8"/><path d="M16 12h-2"/><path d="M22 12h-2"/>'
+        '<path d="m15 19-3-3-3 3"/><path d="m15 5-3 3-3-3"/></svg>'
+    ),
+    "unfold-vertical": (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" '
+        'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" '
+        'stroke-linejoin="round" aria-hidden="true">'
+        '<path d="M12 22v-6"/><path d="M12 8V2"/><path d="M4 12H2"/>'
+        '<path d="M10 12H8"/><path d="M16 12h-2"/><path d="M22 12h-2"/>'
+        '<path d="m15 19-3 3-3-3"/><path d="m15 5-3-3-3 3"/></svg>'
+    ),
+    "file-text": (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" '
+        'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" '
+        'stroke-linejoin="round" aria-hidden="true">'
+        '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/>'
+        '<path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>'
+    ),
+    "archive": (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" '
+        'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" '
+        'stroke-linejoin="round" aria-hidden="true">'
+        '<rect width="20" height="5" x="2" y="3" rx="1"/>'
+        '<path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/>'
+        '<path d="M10 12h4"/></svg>'
+    ),
+    "rotate-ccw": (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" '
+        'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" '
+        'stroke-linejoin="round" aria-hidden="true">'
+        '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>'
+        '<path d="M3 3v5h5"/></svg>'
+    ),
+}
+
+
+def _icon_btn(
+    *,
+    icon: str,
+    title: str,
+    action: str | None = None,
+    href: str | None = None,
+    cmd: str = "",
+    disabled: bool = False,
+    danger: bool = False,
+    extra_class: str = "",
+) -> str:
+    svg = _LUCIDE.get(icon, "")
+    cls = "ico"
+    if danger:
+        cls += " danger"
+    if disabled:
+        cls += " disabled"
+    if extra_class:
+        cls += f" {extra_class}"
+    if href is not None:
+        attrs = f'class="{cls}" href="{_esc(href)}" title="{_esc(title)}"'
+        if disabled:
+            attrs += ' aria-disabled="true" tabindex="-1"'
+        return f"<a {attrs}>{svg}<span class=\"sr-only\">{_esc(title)}</span></a>"
+    attrs = (
+        f'type="button" class="{cls}" title="{_esc(title)}" '
+        f'data-action="{_esc(action or "")}"'
     )
+    if cmd:
+        attrs += f' data-cmd="{_esc(cmd)}"'
+    if disabled:
+        attrs += " disabled"
+    return f"<button {attrs}>{svg}<span class=\"sr-only\">{_esc(title)}</span></button>"
+
+
+def _doc_row_html(d: dict[str, Any], *, mode: str = "active") -> str:
+    """Lean expandable row. mode=active|archived controls actions."""
+    status = d.get("status") or "mounted"
+    archived = status == "archived" or mode == "archived"
+    live = (not archived) and status == "mounted"
+    org, workspace, slug = d["org"], d["workspace"], d["slug"]
+    path = d.get("path") or ""
+    title = d.get("title") or slug
+    summary = d.get("summary") or "No summary."
+    hub_href = doc_url(d) if live else "#"
+    plan_kind = resolve_plan_kind(d, Path(path)) if path else resolve_plan_kind(d)
+    is_plan = bool(plan_kind) and live and not archived
+    cmd_archive = f"dochub archive --org {org} --workspace {workspace} --slug {slug}"
+    cmd_restore = f"dochub restore --org {org} --workspace {workspace} --slug {slug}"
+    cmd_rm = f"dochub rm --org {org} --workspace {workspace} --slug {slug} --delete-files"
+    if archived:
+        badge, badge_lbl = "archived", "Archived"
+        actions = (
+            '<div class="row-actions">'
+            + _icon_btn(icon="rotate-ccw", action="restore", title="Restore to Active", cmd=cmd_restore)
+            + _icon_btn(icon="copy", action="copy", title="Copy path", cmd=path)
+            + _icon_btn(
+                icon="trash",
+                action="rm",
+                title="Delete forever (registry + dochub files/ copy)",
+                danger=True,
+            )
+            + "</div>"
+        )
+        detail_cli = (
+            _icon_btn(icon="terminal", action="copy", title="Copy restore CLI", cmd=cmd_restore)
+            + _icon_btn(icon="file-x", action="copy", title="Copy delete-forever CLI", cmd=cmd_rm)
+        )
+    else:
+        if plan_kind:
+            badge, badge_lbl = ("recap" if plan_kind == "recap" else "plan"), (
+                "Recap" if plan_kind == "recap" else "Plan"
+            )
+        else:
+            badge, badge_lbl = "live", "Live"
+        if is_plan:
+            open_btn = _icon_btn(
+                icon="external-link",
+                action="plan-open",
+                title=f"Open {badge_lbl} viewer (Plan bridge)",
+            ) + _icon_btn(
+                icon="copy",
+                action="copy",
+                title="Copy plan open CLI",
+                cmd=f"dochub plan open --org {org} --workspace {workspace} --slug {slug}",
+            )
+        else:
+            open_btn = _icon_btn(icon="external-link", href=hub_href, title="Open", disabled=not live)
+        actions = (
+            '<div class="row-actions">'
+            + open_btn
+            + _icon_btn(icon="copy", action="copy", title="Copy path", cmd=path)
+            + _icon_btn(icon="archive", action="archive", title="Archive (recoverable)", cmd=cmd_archive)
+            + "</div>"
+        )
+        detail_cli = (
+            _icon_btn(icon="file-x", action="copy", title="Copy archive CLI", cmd=cmd_archive)
+        )
+    updated = str(d.get("updated_at") or "")
+    kind = str(d.get("kind") or "")
+    search_blob = " ".join(
+        [
+            title,
+            slug,
+            org,
+            workspace,
+            path,
+            summary,
+            d.get("id") or "",
+            badge_lbl,
+            kind,
+        ]
+    ).lower()
+    return f"""
+<li class="doc-row" data-org="{_esc(org)}" data-workspace="{_esc(workspace)}" data-slug="{_esc(slug)}"
+    data-status="{badge}" data-title="{_esc(title.lower())}" data-updated="{_esc(updated)}"
+    data-search="{_esc(search_blob)}">
+  <div class="doc-main" data-expand-row title="Click row to show details">
+    <button type="button" class="exp" data-expand aria-expanded="false" title="Show details">{_LUCIDE["chevron-right"]}<span class="sr-only">Show details</span></button>
+    <span class="leaf" aria-hidden="true">{_LUCIDE["file-text"]}</span>
+    <span class="badge {badge}">{badge_lbl}</span>
+    <div class="doc-title">
+      <a class="{"disabled" if (not live or archived) else ""}" href="{_esc(hub_href)}">{_esc(title)}</a>
+      <div class="slug">{_esc(slug)}</div>
+    </div>
+    {actions}
+  </div>
+  <div class="doc-detail" hidden>
+    <p class="summary">{_esc(summary)}</p>
+    <dl class="meta-grid">
+      <dt>id</dt><dd><code>{_esc(d.get("id") or "")}</code></dd>
+      <dt>path</dt><dd><code>{_esc(path)}</code></dd>
+      <dt>kind</dt><dd>{_esc(kind)} · {_esc(str(status))}</dd>
+      <dt>updated</dt><dd>{_esc(updated)}</dd>
+    </dl>
+    <div class="row-actions detail-actions">
+      {detail_cli}
+      <span class="hint">Copy CLI</span>
+    </div>
+  </div>
+</li>
+"""
+
+
+def _build_tree(
+    docs: list[dict[str, Any]],
+) -> dict[str, dict[str, list[dict[str, Any]]]]:
+    tree: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for d in docs:
+        tree.setdefault(d["org"], {}).setdefault(d["workspace"], []).append(d)
+    return tree
+
+
+def _append_tree_html(
+    parts: list[str],
+    tree: dict[str, dict[str, list[dict[str, Any]]]],
+    *,
+    mode: str,
+    tree_id: str,
+) -> None:
+    parts.append(f'<ul class="tree" id="{_esc(tree_id)}">')
+    for o, wss in sorted(tree.items()):
+        org_count = sum(len(ds) for ds in wss.values())
+        parts.append(
+            f'<li class="group org" data-org="{_esc(o)}">'
+            f'<div class="group-bar">'
+            f'<button type="button" class="group-head" data-toggle-group aria-expanded="true">'
+            f'<span class="twisty">{_LUCIDE["chevron-right"]}</span>'
+            f'<span class="icon">{_LUCIDE["folder-open"]}</span>'
+            f'<span class="name">{_esc(o)}</span>'
+            f'<span class="count" data-count>{org_count}</span>'
+            f"</button></div>"
+            f'<ul class="group-body">'
+        )
+        for w, ds in sorted(wss.items()):
+            parts.append(
+                f'<li class="group ws" data-org="{_esc(o)}" data-workspace="{_esc(w)}">'
+                f'<div class="group-bar">'
+                f'<button type="button" class="group-head" data-toggle-group aria-expanded="true">'
+                f'<span class="twisty">{_LUCIDE["chevron-right"]}</span>'
+                f'<span class="icon">{_LUCIDE["folder"]}</span>'
+                f'<span class="name">{_esc(w)}</span>'
+                f'<span class="count" data-count>{len(ds)}</span>'
+                f"</button></div>"
+                f'<ul class="group-body doc-list">'
+            )
+            for d in sorted(ds, key=lambda x: (x.get("title") or x["slug"]).lower()):
+                parts.append(_doc_row_html(d, mode=mode))
+            parts.append("</ul></li>")
+        parts.append("</ul></li>")
+    parts.append("</ul>")
 
 
 def render_hub(reg: dict[str, Any], *, org: str | None = None, workspace: str | None = None) -> str:
     docs = find_docs(reg, org=org, workspace=workspace)
-    # group
-    tree: dict[str, dict[str, list[dict[str, Any]]]] = {}
-    for d in docs:
-        tree.setdefault(d["org"], {}).setdefault(d["workspace"], []).append(d)
+    active_docs = [d for d in docs if d.get("status") != "archived"]
+    archived_docs = [d for d in docs if d.get("status") == "archived"]
+    active_tree = _build_tree(active_docs)
+    archived_tree = _build_tree(archived_docs)
 
-    live_n = sum(1 for d in docs if d.get("status") == "mounted")
-    paused_n = len(docs) - live_n
+    archived_n = len(archived_docs)
     crumb = ""
     if org and workspace:
         crumb = (
@@ -514,158 +1242,245 @@ def render_hub(reg: dict[str, Any], *, org: str | None = None, workspace: str | 
 
     parts = [
         "<!DOCTYPE html>",
-        '<html lang="en"><head><meta charset="utf-8">',
+        '<html lang="en" data-theme="zinc"><head><meta charset="utf-8">',
         '<meta name="viewport" content="width=device-width, initial-scale=1">',
         "<title>dochub</title>",
+        "<script>(function(){try{var t=localStorage.getItem('dochub-theme');"
+        "if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}})();</script>",
         '<link rel="preconnect" href="https://fonts.googleapis.com">',
         '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>',
         '<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">',
         "<style>",
-        ":root{",
-        "--bg:#10141c;--bg2:#161c27;--fg:#e8eef6;--muted:#8b97a8;--live:#3ecf8e;--paused:#e8a23a;",
-        "--card:#1a2230;--line:#2a3548;--danger:#e86a73;--btn:#222b3a;--accent:#7eb6ff;",
-        "--rack:#c45c26;--shadow:0 12px 40px rgba(0,0,0,.35)}",
+        ":root,:root[data-theme=zinc]{",
+        "--bg:#09090b;--bg2:#0c0c0e;--fg:#fafafa;--muted:#a1a1aa;--live:#4ade80;--paused:#fbbf24;",
+        "--archived:#a78bfa;--card:#09090b;--line:#27272a;--danger:#f87171;--accent:#e4e4e7;",
+        "--ring:#3f3f46;--hover:#18181b;--indent:1.15rem}",
+        ":root[data-theme=slate]{",
+        "--bg:#0f172a;--bg2:#020617;--fg:#f8fafc;--muted:#94a3b8;--live:#34d399;--paused:#fbbf24;",
+        "--archived:#a78bfa;--card:#0f172a;--line:#1e293b;--danger:#f87171;--accent:#cbd5e1;",
+        "--ring:#334155;--hover:#1e293b;--indent:1.15rem}",
+        ":root[data-theme=ocean]{",
+        "--bg:#0b1220;--bg2:#071018;--fg:#e8f1ff;--muted:#8aa0b8;--live:#2dd4bf;--paused:#fbbf24;",
+        "--archived:#c4b5fd;--card:#0d1524;--line:#1c2a3d;--danger:#fb7185;--accent:#9ec5ff;",
+        "--ring:#2a3f5a;--hover:#152033;--indent:1.15rem}",
+        ":root[data-theme=light]{",
+        "--bg:#fafafa;--bg2:#f4f4f5;--fg:#18181b;--muted:#71717a;--live:#16a34a;--paused:#d97706;",
+        "--archived:#7c3aed;--card:#ffffff;--line:#e4e4e7;--danger:#dc2626;--accent:#3f3f46;",
+        "--ring:#a1a1aa;--hover:#f4f4f5;--indent:1.15rem}",
         "*{box-sizing:border-box}",
-        "body{margin:0;min-height:100vh;color:var(--fg);font:15px/1.55 'IBM Plex Sans',system-ui,sans-serif;",
-        "background:radial-gradient(900px 420px at 12% -10%,#1c2838 0%,transparent 55%),",
-        "radial-gradient(700px 380px at 100% 0%,#1a1820 0%,transparent 50%),var(--bg)}",
-        "main{max-width:880px;margin:0 auto;padding:2rem 1.25rem 4.5rem}",
+        "body{margin:0;min-height:100vh;color:var(--fg);font:14px/1.45 'IBM Plex Sans',system-ui,sans-serif;",
+        "background:var(--bg);-webkit-font-smoothing:antialiased}",
+        "main{max-width:1100px;margin:0 auto;padding:1.5rem 1rem 3.5rem}",
+        ".sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;",
+        "clip:rect(0,0,0,0);white-space:nowrap;border:0}",
         ".mast{display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;",
-        "gap:1rem;margin-bottom:1.35rem;padding-bottom:1.1rem;border-bottom:1px solid var(--line)}",
+        "gap:.85rem;margin-bottom:.85rem}",
         ".brand{display:flex;align-items:baseline;gap:.65rem}",
-        ".brand h1{font:600 1.85rem/1 'IBM Plex Mono',ui-monospace,monospace;margin:0;letter-spacing:-.03em}",
-        ".brand .port{font:500 .78rem/1 'IBM Plex Mono',monospace;color:var(--rack);",
-        "border:1px solid color-mix(in srgb,var(--rack) 45%,transparent);padding:.28rem .5rem;border-radius:999px}",
-        ".stats{display:flex;gap:.55rem;flex-wrap:wrap}",
-        ".stat{font:500 .75rem/1 'IBM Plex Mono',monospace;color:var(--muted);",
-        "background:var(--card);border:1px solid var(--line);padding:.4rem .65rem;border-radius:999px}",
+        ".brand h1{font:600 1.25rem/1 'IBM Plex Sans',system-ui,sans-serif;margin:0;letter-spacing:-.02em}",
+        ".brand .port{font:500 .7rem/1 'IBM Plex Mono',monospace;color:var(--muted);",
+        "border:1px solid var(--line);padding:.22rem .45rem;border-radius:999px}",
+        ".stats{display:flex;gap:.4rem;flex-wrap:wrap}",
+        ".stat{font:500 .7rem/1 'IBM Plex Mono',monospace;color:var(--muted);",
+        "border:1px solid var(--line);padding:.3rem .5rem;border-radius:999px}",
         ".stat strong{color:var(--fg);font-weight:600}",
-        ".lead{color:var(--muted);margin:0 0 1.35rem;max-width:40rem}",
-        ".lead code{font-family:'IBM Plex Mono',ui-monospace,monospace;font-size:.86em;",
-        "background:var(--bg2);padding:.05rem .35rem;border-radius:4px}",
-        ".crumb{color:var(--muted);font:500 .85rem/1.4 'IBM Plex Mono',monospace;margin:0 0 1rem}",
-        ".crumb a{color:var(--accent);text-decoration:none}.crumb a:hover{text-decoration:underline}",
+        ".lead{color:var(--muted);margin:0 0 .85rem;max-width:44rem;font-size:.875rem}",
+        ".crumb{color:var(--muted);font:500 .8rem/1.4 'IBM Plex Mono',monospace;margin:0 0 .75rem}",
+        ".crumb a{color:var(--fg);text-decoration:none}.crumb a:hover{text-decoration:underline}",
         ".crumb span{margin:0 .35rem;opacity:.5}",
-        "a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}",
+        "a{color:var(--fg);text-decoration:none}a:hover{text-decoration:underline}",
         "a.disabled{color:var(--muted);pointer-events:none;text-decoration:line-through}",
-        ".toc{border:1px solid var(--line);border-radius:12px;padding:1rem 1.15rem 1.05rem;",
-        "background:linear-gradient(180deg,var(--card),var(--bg2));margin-bottom:1.75rem;box-shadow:var(--shadow)}",
-        ".toc-label{display:block;font:600 .72rem/1 'IBM Plex Mono',monospace;letter-spacing:.08em;",
-        "text-transform:uppercase;color:var(--muted);margin-bottom:.65rem}",
-        ".toc ul{margin:.2rem 0;padding-left:1.1rem}.toc li{margin:.28rem 0}",
-        ".empty{border:1px dashed var(--line);border-radius:12px;padding:1.5rem 1.25rem;background:var(--bg2);",
+        ".toolbar{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin:0 0 .85rem}",
+        ".search{position:relative;flex:1 1 16rem;min-width:12rem}",
+        ".search svg{position:absolute;left:.65rem;top:50%;transform:translateY(-50%);color:var(--muted);pointer-events:none}",
+        ".search input,.toolbar select{width:100%;appearance:none;border:1px solid var(--line);background:var(--bg);",
+        "color:var(--fg);border-radius:.5rem;padding:.45rem .65rem .45rem 2rem;font:inherit}",
+        ".toolbar select{width:auto;min-width:8.5rem;padding-left:.65rem;padding-right:1.6rem;",
+        "background-image:url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%23a1a1aa' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E\");",
+        "background-repeat:no-repeat;background-position:right .45rem center}",
+        ".search input:focus,.toolbar select:focus{outline:2px solid var(--ring);outline-offset:1px}",
+        ".toolbar .tree-ops{display:inline-flex;gap:.25rem;margin-left:auto}",
+        ".toolbar .ghost{appearance:none;display:inline-flex;align-items:center;gap:.35rem;",
+        "border:1px solid var(--line);background:transparent;color:var(--muted);border-radius:.5rem;",
+        "padding:.4rem .6rem;font:500 .75rem/1 'IBM Plex Sans',system-ui,sans-serif;cursor:pointer}",
+        ".toolbar .ghost:hover{color:var(--fg);background:var(--hover)}",
+        ".toolbar .ghost:focus-visible{outline:2px solid var(--ring);outline-offset:2px}",
+        ".empty{border:1px dashed var(--line);border-radius:.75rem;padding:1.5rem 1.25rem;",
         "color:var(--muted);margin:1rem 0 2rem}.empty code{font-family:'IBM Plex Mono',monospace;color:var(--fg)}",
         ".empty strong{color:var(--fg);display:block;margin-bottom:.35rem;font-weight:600}",
-        "h2{font:600 1.05rem/1.3 'IBM Plex Mono',monospace;margin:2rem 0 .65rem;letter-spacing:-.02em}",
-        "h3{font:500 .92rem/1.3 'IBM Plex Sans',sans-serif;margin:1.15rem 0 .45rem;color:var(--muted)}",
-        ".doc{border:1px solid var(--line);border-radius:12px;padding:1rem 1.05rem .95rem;background:var(--card);",
-        "margin:0 0 .75rem;transition:border-color .15s ease,transform .15s ease}",
-        ".doc:hover{border-color:#3a4b63}",
-        ".doc-title{display:flex;flex-wrap:wrap;align-items:center;gap:.45rem;font-weight:600}",
-        ".badge{display:inline-block;font:600 .68rem/1 'IBM Plex Mono',monospace;letter-spacing:.06em;",
-        "padding:.22rem .48rem;border-radius:999px;vertical-align:middle}",
-        ".badge.live{background:rgba(62,207,142,.14);color:var(--live);border:1px solid rgba(62,207,142,.28)}",
-        ".badge.paused{background:rgba(232,162,58,.12);color:var(--paused);border:1px solid rgba(232,162,58,.28)}",
-        ".summary{color:var(--muted);margin:.4rem 0 .2rem}",
-        ".meta{font:400 .78rem/1.4 'IBM Plex Mono',monospace;color:var(--muted);margin:.15rem 0 0;",
-        "overflow-wrap:anywhere}",
-        ".actions{display:flex;flex-wrap:wrap;gap:.4rem;margin-top:.7rem;padding-top:.7rem;",
-        "border-top:1px solid var(--line)}",
-        ".btn{appearance:none;border:1px solid var(--line);background:var(--btn);color:var(--fg);",
-        "font:500 .78rem/1.2 'IBM Plex Sans',system-ui,sans-serif;padding:.38rem .7rem;border-radius:8px;",
-        "cursor:pointer;text-decoration:none;display:inline-block}",
-        "a.btn{color:var(--fg)}a.btn:hover{text-decoration:none;border-color:#455872}",
-        ".btn:hover{border-color:#455872}.btn:focus-visible{outline:2px solid var(--accent);outline-offset:2px}",
-        ".btn:disabled,.btn.disabled{opacity:.4;pointer-events:none}",
-        ".btn.danger{border-color:#6a3038;color:#ffb4b8}.btn.danger:hover{border-color:var(--danger)}",
-        ".btn.ghost{background:transparent;color:var(--muted)}",
-        "#toast{position:fixed;bottom:1rem;right:1rem;background:#152033;border:1px solid var(--line);",
-        "padding:.65rem .9rem;border-radius:10px;display:none;z-index:20;max-width:22rem;font-size:.85rem;",
-        "box-shadow:var(--shadow)}",
+        ".board{border:1px solid var(--line);border-radius:.75rem;background:var(--card);overflow:hidden}",
+        ".tree{list-style:none;margin:0;padding:.25rem 0}",
+        ".tree ul{list-style:none;margin:0;padding:0}",
+        ".group{border-top:1px solid var(--line)}.group:first-child{border-top:0}",
+        ".group-bar{display:flex;align-items:center;gap:.25rem;width:100%}",
+        ".group-bar:hover{background:var(--hover)}",
+        ".group-head{display:flex;align-items:center;gap:.45rem;flex:1;min-width:0;padding:.5rem .35rem .5rem .75rem;",
+        "background:transparent;border:0;color:var(--fg);font:500 .82rem/1.2 'IBM Plex Sans',system-ui,sans-serif;",
+        "cursor:pointer;text-align:left}",
+        ".group-head .twisty{display:inline-grid;place-items:center;width:1.25rem;color:var(--muted);flex:0 0 auto}",
+        ".group-head .twisty svg{transition:transform .15s ease;transform:rotate(90deg)}",
+        ".group[data-collapsed]>.group-bar .twisty svg{transform:rotate(0deg)}",
+        ".group[data-collapsed]>.group-body{display:none}",
+        ".group.org>.group-bar .group-head{font-weight:600}",
+        ".group.ws>.group-bar .group-head{padding-left:calc(.75rem + var(--indent));color:var(--muted);font-weight:500}",
+        ".group.ws>.group-bar .group-head .name{color:var(--fg)}",
+        ".group-actions{display:inline-flex;gap:.1rem;padding-right:.55rem;opacity:.55;transition:opacity .12s ease}",
+        ".group-bar:hover .group-actions,.group-actions:focus-within{opacity:1}",
+        ".count{margin-left:.15rem;color:var(--muted);font:400 .72rem/1 'IBM Plex Mono',monospace}",
+        ".group-body.doc-list{padding:0 0 .2rem}",
+        ".doc-row{padding:0}",
+        ".doc-main{display:grid;grid-template-columns:1.75rem 1rem auto minmax(0,1fr) auto;",
+        "gap:.35rem .45rem;align-items:center;padding:.35rem .75rem .35rem calc(.75rem + 2 * var(--indent));",
+        "cursor:pointer}",
+        ".doc-main:hover{background:var(--hover)}",
+        ".doc-row[data-open]>.doc-main{background:var(--hover)}",
+        ".doc-main a,.doc-main .ico,.doc-main .row-actions{cursor:auto}",
+        ".doc-main a{cursor:pointer}",
+        ".leaf{display:inline-grid;color:var(--muted)}",
+        ".doc-title{min-width:0}.doc-title a{font-weight:500;font-size:.875rem}",
+        ".doc-title .slug{font:400 .7rem/1.3 'IBM Plex Mono',monospace;color:var(--muted);margin-top:.08rem;",
+        "overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
+        ".badge{display:inline-flex;align-items:center;font:500 .68rem/1 'IBM Plex Sans',system-ui,sans-serif;",
+        "padding:.18rem .4rem;border-radius:999px;border:1px solid transparent;justify-self:start}",
+        ".badge.live{background:rgba(74,222,128,.08);color:var(--live);border-color:rgba(74,222,128,.2)}",
+        ".badge.paused{background:rgba(251,191,36,.08);color:var(--paused);border-color:rgba(251,191,36,.22)}",
+        ".badge.archived{background:rgba(167,139,250,.1);color:var(--archived);border-color:rgba(167,139,250,.28)}",
+        ".badge.plan{background:rgba(126,182,255,.12);color:var(--control);border-color:rgba(126,182,255,.28)}",
+        ".badge.recap{background:rgba(253,186,116,.12);color:var(--signal);border-color:rgba(253,186,116,.28)}",
+        ".tabs{display:flex;gap:.35rem;margin:0 0 .85rem;flex-wrap:wrap}",
+        ".tab{appearance:none;border:1px solid var(--line);background:transparent;color:var(--muted);",
+        "border-radius:.5rem;padding:.4rem .7rem;font:500 .8rem/1 'IBM Plex Sans',system-ui,sans-serif;cursor:pointer}",
+        ".tab[aria-selected='true']{color:var(--fg);background:var(--hover);border-color:var(--ring)}",
+        ".tab:hover{color:var(--fg)}.tab:focus-visible{outline:2px solid var(--ring);outline-offset:2px}",
+        ".view[hidden]{display:none !important}",
+        ".row-actions{display:inline-flex;gap:.15rem;align-items:center;justify-content:flex-end}",
+        ".ico,.exp{appearance:none;display:inline-grid;place-items:center;width:1.75rem;height:1.75rem;",
+        "border:1px solid transparent;border-radius:.375rem;background:transparent;color:var(--muted);",
+        "cursor:pointer;text-decoration:none;padding:0;transition:background .12s ease,color .12s ease,border-color .12s ease}",
+        "a.ico{color:var(--muted)}.ico:hover,.exp:hover{background:var(--bg);color:var(--fg);text-decoration:none;",
+        "border-color:var(--line)}",
+        ".ico:focus-visible,.exp:focus-visible,.group-head:focus-visible,.search input:focus-visible{",
+        "outline:2px solid var(--ring);outline-offset:2px}",
+        ".ico.disabled,.ico:disabled{opacity:.35;pointer-events:none}",
+        ".ico.danger:hover{color:var(--danger);border-color:rgba(248,113,113,.35);background:rgba(248,113,113,.08)}",
+        ".exp svg{transition:transform .15s ease}.exp[aria-expanded='true'] svg{transform:rotate(90deg)}",
+        ".doc-detail{padding:.15rem .75rem .75rem calc(.75rem + 2 * var(--indent) + 2.2rem);",
+        "border-top:1px solid transparent}",
+        ".doc-row[data-open]>.doc-detail{border-top-color:var(--line);background:#0a0a0a}",
+        ".summary{margin:0 0 .55rem;color:var(--muted);font-size:.875rem}",
+        ".meta-grid{margin:0;display:grid;gap:.2rem .65rem;grid-template-columns:auto 1fr;",
+        "font:400 .75rem/1.45 'IBM Plex Mono',monospace}",
+        ".meta-grid dt{color:var(--muted);margin:0}.meta-grid dd{margin:0;color:var(--fg);overflow-wrap:anywhere}",
+        ".meta-grid dd code{font:inherit;background:var(--hover);padding:.05rem .3rem;border-radius:4px;",
+        "border:1px solid var(--line)}",
+        ".detail-actions{margin-top:.55rem}.detail-actions .hint{color:var(--muted);font-size:.72rem;margin-left:.35rem}",
+        ".filter-empty{display:none;padding:1.25rem .9rem;color:var(--muted);font-size:.875rem}",
+        ".board.is-empty .filter-empty{display:block}.board.is-empty .tree{display:none}",
+        "#toast{position:fixed;bottom:1rem;right:1rem;background:#18181b;border:1px solid var(--line);",
+        "padding:.65rem .9rem;border-radius:.5rem;display:none;z-index:20;max-width:22rem;font-size:.85rem}",
         "#toast.show{display:block}",
-        "@media (max-width:640px){.brand h1{font-size:1.5rem}}",
-        "@media (prefers-reduced-motion:reduce){.doc{transition:none}}",
+        "@media (max-width:720px){.doc-main{grid-template-columns:1.75rem auto minmax(0,1fr);",
+        "grid-template-areas:'exp badge actions' 'leaf title actions';padding-left:.75rem}",
+        ".doc-main .exp{grid-area:exp}.doc-main .badge{grid-area:badge}.doc-main .leaf{display:none}",
+        ".doc-main .doc-title{grid-area:title}.doc-main .row-actions{grid-area:actions}",
+        ".doc-detail{padding-left:2.5rem}.group.ws>.group-bar .group-head{padding-left:.75rem}}",
+        "@media (prefers-reduced-motion:reduce){.exp svg,.group-head .twisty svg,.ico{transition:none}}",
         "</style></head><body><main>",
         '<header class="mast">',
         '<div class="brand"><h1>dochub</h1>',
         f'<span class="port">{HOST}:{PORT}</span></div>',
-        f'<div class="stats"><span class="stat"><strong>{len(docs)}</strong> docs</span>',
-        f'<span class="stat"><strong>{live_n}</strong> live</span>',
-        f'<span class="stat"><strong>{paused_n}</strong> paused</span></div>',
+        f'<div class="stats"><span class="stat"><strong id="stat-total">{len(active_docs)}</strong> active</span>',
+        f'<span class="stat"><strong id="stat-archived">{archived_n}</strong> archived</span></div>',
         "</header>",
-        '<p class="lead">One localhost hub for HTML and Markdown. Pause keeps the registry; '
-        "resume restores the same URL. Actions hit the local API; "
-        "<code>Copy cmd</code> is for an AI session.</p>",
+        '<p class="lead">File-tree registry: HTML, MD, and Agent-Native plans (<code>plan.mdx</code>). '
+        "Plan/Recap <strong>Open</strong> launches the Plan bridge. Archive hides a card; "
+        "restore or delete forever from the Archived tab.</p>",
         crumb,
         '<div id="toast" role="status"></div>',
+        '<div class="tabs" role="tablist" aria-label="Registry views">',
+        '<button type="button" class="tab" role="tab" id="tab-active" data-view="active" '
+        'aria-controls="view-active" aria-selected="true">Active</button>',
+        '<button type="button" class="tab" role="tab" id="tab-archived" data-view="archived" '
+        f'aria-controls="view-archived" aria-selected="false">Archived ({archived_n})</button>',
+        "</div>",
     ]
 
-    # TOC
-    parts.append('<nav class="toc" aria-label="Contents"><span class="toc-label">Contents</span>')
-    if not tree:
+    # Shared toolbar (filter/sort/theme apply to the visible tree).
+    parts.append('<div class="toolbar" role="search">')
+    parts.append(
+        f'<div class="search">{_LUCIDE["search"]}'
+        '<input id="filter-q" type="search" placeholder="Filter by title, slug, path, org…" '
+        'autocomplete="off" /></div>'
+    )
+    parts.append(
+        '<select id="sort-by" aria-label="Sort">'
+        '<option value="title">Sort: title</option>'
+        '<option value="slug">Sort: slug</option>'
+        '<option value="updated">Sort: updated</option>'
+        "</select>"
+    )
+    parts.append(
+        '<select id="theme-pick" aria-label="Theme">'
+        '<option value="zinc">Theme: zinc</option>'
+        '<option value="slate">Theme: slate</option>'
+        '<option value="ocean">Theme: ocean</option>'
+        '<option value="light">Theme: light</option>'
+        "</select>"
+    )
+    parts.append(
+        '<div class="tree-ops" role="group" aria-label="Tree fold">'
+        f'<button type="button" class="ghost" id="expand-all" title="Expand all folders">'
+        f'{_LUCIDE["unfold-vertical"]}<span>Expand all</span></button>'
+        f'<button type="button" class="ghost" id="collapse-all" title="Collapse all folders">'
+        f'{_LUCIDE["fold-vertical"]}<span>Collapse all</span></button>'
+        "</div>"
+    )
+    parts.append("</div>")
+
+    # Active view
+    parts.append('<div class="view" id="view-active" data-view-panel="active" role="tabpanel" aria-labelledby="tab-active">')
+    if not active_tree:
         parts.append(
-            '<div class="empty"><strong>No documents yet</strong>'
-            "Register one with <code>dochub add … --mount</code>, then refresh.</div>"
+            '<div class="empty"><strong>No active documents</strong>'
+            "Register one with <code>dochub add … --mount</code>, or restore from Archived.</div>"
         )
     else:
-        parts.append("<ul>")
-        for o, wss in sorted(tree.items()):
-            parts.append(f'<li><a href="/o/{urllib.parse.quote(o)}/">{_esc(o)}</a><ul>')
-            for w, ds in sorted(wss.items()):
-                parts.append(
-                    f'<li><a href="/o/{urllib.parse.quote(o)}/w/{urllib.parse.quote(w)}/">{_esc(w)}</a>'
-                    f" ({len(ds)})<ul>"
-                )
-                for d in sorted(ds, key=lambda x: x["slug"]):
-                    live = d.get("status") == "mounted"
-                    badge = "LIVE" if live else "PAUSED"
-                    href = doc_url(d) if live else "#"
-                    cls = "" if live else ' class="disabled"'
-                    parts.append(
-                        f'<li><span class="badge {"live" if live else "paused"}">{badge}</span> '
-                        f'<a href="{href}"{cls}>{_esc(d.get("title") or d["slug"])}</a></li>'
-                    )
-                parts.append("</ul></li>")
-            parts.append("</ul></li>")
-        parts.append("</ul>")
-    parts.append("</nav>")
+        parts.append('<div class="board" id="board-active">')
+        parts.append('<div class="filter-empty">No documents match this filter.</div>')
+        _append_tree_html(parts, active_tree, mode="active", tree_id="tree-active")
+        parts.append("</div>")
+    parts.append("</div>")
 
-    # Detail sections
-    for o, wss in sorted(tree.items()):
-        parts.append(f'<h2 id="org-{_esc(o)}"><a href="/o/{urllib.parse.quote(o)}/">{_esc(o)}</a></h2>')
-        for w, ds in sorted(wss.items()):
-            parts.append(
-                f'<h3 id="ws-{_esc(o)}-{_esc(w)}">'
-                f'<a href="/o/{urllib.parse.quote(o)}/w/{urllib.parse.quote(w)}/">{_esc(w)}</a></h3>'
-            )
-            for d in sorted(ds, key=lambda x: x["slug"]):
-                live = d.get("status") == "mounted"
-                badge = "LIVE" if live else "PAUSED"
-                href = doc_url(d)
-                title = _esc(d.get("title") or d["slug"])
-                link = (
-                    f'<a href="{href}">{title}</a>'
-                    if live
-                    else f'<a class="disabled" href="#">{title}</a>'
-                )
-                parts.append('<article class="doc">')
-                parts.append(
-                    f'<div class="doc-title"><span class="badge {"live" if live else "paused"}">'
-                    f"{badge}</span>{link}</div>"
-                )
-                parts.append(f'<p class="summary">{_esc(d.get("summary") or "No summary.")}</p>')
-                parts.append(
-                    f'<p class="meta"><code>{_esc(d["id"])}</code> · {_esc(d.get("path", ""))}</p>'
-                )
-                parts.append(_doc_actions_html(d))
-                parts.append("</article>")
+    # Archived view
+    parts.append(
+        '<div class="view" id="view-archived" data-view-panel="archived" role="tabpanel" '
+        'aria-labelledby="tab-archived" hidden>'
+    )
+    if not archived_tree:
+        parts.append(
+            '<div class="empty"><strong>No archived documents</strong>'
+            "Archive from Active keeps the card here so you can restore it later.</div>"
+        )
+    else:
+        parts.append('<div class="board" id="board-archived">')
+        parts.append('<div class="filter-empty">No documents match this filter.</div>')
+        _append_tree_html(parts, archived_tree, mode="archived", tree_id="tree-archived")
+        parts.append("</div>")
+    parts.append("</div>")
 
     parts.append(
         """
 <script>
 (function () {
   const toast = document.getElementById('toast');
+  const qEl = document.getElementById('filter-q');
+  const sortEl = document.getElementById('sort-by');
+  const themeEl = document.getElementById('theme-pick');
+  const THEME_KEY = 'dochub-theme';
+  const VIEW_KEY = 'dochub-view';
+  let currentView = 'active';
+
   function showToast(msg) {
+    if (!toast) return;
     toast.textContent = msg;
     toast.classList.add('show');
     clearTimeout(showToast._t);
@@ -681,35 +1496,184 @@ def render_hub(reg: dict[str, Any], *, org: str | None = None, workspace: str | 
     if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
     return data;
   }
+  function activeTree() {
+    return document.getElementById(currentView === 'archived' ? 'tree-archived' : 'tree-active');
+  }
+  function activeBoard() {
+    return document.getElementById(currentView === 'archived' ? 'board-archived' : 'board-active');
+  }
+  function setView(view) {
+    currentView = view === 'archived' ? 'archived' : 'active';
+    document.querySelectorAll('[data-view-panel]').forEach((panel) => {
+      panel.hidden = panel.getAttribute('data-view-panel') !== currentView;
+    });
+    document.querySelectorAll('.tab[data-view]').forEach((tab) => {
+      const on = tab.getAttribute('data-view') === currentView;
+      tab.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    try { localStorage.setItem(VIEW_KEY, currentView); } catch (e) {}
+    applyFilterSort();
+  }
+
+  function applyFilterSort() {
+    const tree = activeTree();
+    const board = activeBoard();
+    if (!tree) return;
+    const q = ((qEl && qEl.value) || '').trim().toLowerCase();
+    const sortBy = (sortEl && sortEl.value) || 'title';
+    let visibleDocs = 0;
+
+    tree.querySelectorAll('.group.ws').forEach((ws) => {
+      const list = ws.querySelector('.doc-list');
+      if (!list) return;
+      const rows = Array.from(list.querySelectorAll(':scope > .doc-row'));
+      rows.sort((a, b) => {
+        const key = sortBy === 'updated' ? 'updated' : sortBy === 'slug' ? 'slug' : 'title';
+        const av = a.getAttribute('data-' + key) || '';
+        const bv = b.getAttribute('data-' + key) || '';
+        if (sortBy === 'updated') return bv.localeCompare(av);
+        return av.localeCompare(bv);
+      }).forEach((row) => list.appendChild(row));
+
+      let wsVisible = 0;
+      rows.forEach((row) => {
+        const hay = row.getAttribute('data-search') || '';
+        const show = !q || hay.includes(q);
+        row.hidden = !show;
+        if (show) wsVisible += 1;
+      });
+      ws.hidden = wsVisible === 0;
+      const c = ws.querySelector(':scope > .group-bar [data-count]');
+      if (c) c.textContent = String(wsVisible);
+      visibleDocs += wsVisible;
+    });
+
+    tree.querySelectorAll('.group.org').forEach((org) => {
+      const kids = Array.from(org.querySelectorAll(':scope > .group-body > .group.ws'));
+      const n = kids.reduce((acc, ws) => acc + (ws.hidden ? 0 : 1), 0);
+      const docN = kids.reduce((acc, ws) => {
+        if (ws.hidden) return acc;
+        const c = ws.querySelector(':scope > .group-bar [data-count]');
+        return acc + (c ? Number(c.textContent || 0) : 0);
+      }, 0);
+      org.hidden = n === 0;
+      const c = org.querySelector(':scope > .group-bar [data-count]');
+      if (c) c.textContent = String(docN);
+    });
+
+    if (board) board.classList.toggle('is-empty', visibleDocs === 0);
+  }
+
+  if (qEl) qEl.addEventListener('input', applyFilterSort);
+  if (sortEl) sortEl.addEventListener('change', applyFilterSort);
+  if (themeEl) {
+    const cur = document.documentElement.getAttribute('data-theme') || 'zinc';
+    themeEl.value = cur;
+    themeEl.addEventListener('change', () => {
+      const t = themeEl.value || 'zinc';
+      document.documentElement.setAttribute('data-theme', t);
+      try { localStorage.setItem(THEME_KEY, t); } catch (e) {}
+    });
+  }
+  document.querySelectorAll('.tab[data-view]').forEach((tab) => {
+    tab.addEventListener('click', () => setView(tab.getAttribute('data-view')));
+  });
+  try {
+    const saved = localStorage.getItem(VIEW_KEY);
+    if (saved === 'archived') setView('archived');
+  } catch (e) {}
+
+  function setAllGroups(collapsed) {
+    const tree = activeTree();
+    if (!tree) return;
+    tree.querySelectorAll('.group').forEach((group) => {
+      group.toggleAttribute('data-collapsed', !!collapsed);
+      const btn = group.querySelector(':scope > .group-bar > .group-head[data-toggle-group]');
+      if (btn) btn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    });
+  }
+  const expandAll = document.getElementById('expand-all');
+  const collapseAll = document.getElementById('collapse-all');
+  if (expandAll) expandAll.addEventListener('click', () => setAllGroups(false));
+  if (collapseAll) collapseAll.addEventListener('click', () => setAllGroups(true));
+
   document.addEventListener('click', async (ev) => {
+    const groupBtn = ev.target.closest('[data-toggle-group]');
+    if (groupBtn) {
+      const group = groupBtn.closest('.group');
+      if (!group) return;
+      const collapsed = group.toggleAttribute('data-collapsed');
+      groupBtn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+      return;
+    }
+
+    // Handle icon actions BEFORE row-expand. An early return inside .doc-main
+    // used to swallow pause/archive/copy clicks (Open still worked as a link).
     const btn = ev.target.closest('[data-action]');
-    if (!btn) return;
-    const row = btn.closest('.actions');
-    if (!row) return;
-    const action = btn.getAttribute('data-action');
-    const payload = {
-      org: row.getAttribute('data-org'),
-      workspace: row.getAttribute('data-workspace'),
-      slug: row.getAttribute('data-slug'),
-    };
-    try {
-      if (action === 'copy') {
-        const cmd = btn.getAttribute('data-cmd') || '';
-        await navigator.clipboard.writeText(cmd);
-        showToast('Copied: ' + cmd);
-        return;
-      }
-      if (action === 'rm') {
-        if (!confirm('Remove ' + payload.org + '/' + payload.workspace + '/' + payload.slug + ' from the registry?')) {
+    if (btn) {
+      const host = btn.closest('.doc-row, .group');
+      if (!host) return;
+      const action = btn.getAttribute('data-action');
+      const payload = {
+        org: host.getAttribute('data-org'),
+        workspace: host.getAttribute('data-workspace'),
+        slug: host.getAttribute('data-slug'),
+      };
+      const scope = [payload.org, payload.workspace, payload.slug].filter(Boolean).join('/');
+      try {
+        if (action === 'copy') {
+          const cmd = btn.getAttribute('data-cmd') || '';
+          await navigator.clipboard.writeText(cmd);
+          showToast('Copied');
           return;
         }
+        if (action === 'plan-open') {
+          btn.disabled = true;
+          showToast('Starting Plan bridge…');
+          try {
+            const data = await api('plan/open', payload);
+            if (!data.url) throw new Error(data.error || 'No plan URL');
+            window.open(data.url, '_blank', 'noopener,noreferrer');
+            showToast(data.reused ? 'Opened (reused bridge)' : 'Opened Plan viewer');
+          } catch (err) {
+            showToast(String(err.message || err));
+          } finally {
+            btn.disabled = false;
+          }
+          return;
+        }
+        if (action === 'archive') {
+          if (!confirm('Archive ' + scope + '? You can restore it from the Archived tab.')) return;
+        }
+        if (action === 'restore') {
+          if (!confirm('Restore ' + scope + ' to Active?')) return;
+        }
+        if (action === 'rm') {
+          if (!confirm('DELETE FOREVER: remove ' + scope + ' from the registry and delete its copy under dochub files/ (if any)?')) {
+            return;
+          }
+          payload.delete_files = true;
+        }
+        btn.disabled = true;
+        await api(action, payload);
+        location.reload();
+      } catch (err) {
+        btn.disabled = false;
+        showToast(String(err.message || err));
       }
-      btn.disabled = true;
-      await api(action, payload);
-      location.reload();
-    } catch (err) {
-      btn.disabled = false;
-      showToast(String(err.message || err));
+      return;
+    }
+
+    const main = ev.target.closest('.doc-main[data-expand-row]');
+    if (main) {
+      if (ev.target.closest('a')) return;
+      const row = main.closest('.doc-row');
+      if (!row) return;
+      const open = row.toggleAttribute('data-open');
+      const exp = row.querySelector('[data-expand]');
+      if (exp) exp.setAttribute('aria-expanded', open ? 'true' : 'false');
+      const detail = row.querySelector('.doc-detail');
+      if (detail) detail.hidden = !open;
     }
   });
 })();
@@ -729,10 +1693,125 @@ def _esc(s: str) -> str:
     )
 
 
-def render_markdown_page(title: str, source: str, *, raw_href: str) -> str:
+def render_meta_bar(doc: dict[str, Any], served_file: Path | None = None) -> str:
+    """Fixed chrome so every mounted page shows registry path + file being served.
+
+    Collapses to a bottom-left chip; preference is stored in localStorage.
+    """
+    doc_path = doc.get("path") or ""
+    served = str(served_file.resolve()) if served_file else doc_path
+    title = doc.get("title") or doc.get("slug") or doc.get("id") or ""
+    bare_href = "?bare=1"
+    return f"""
+<aside id="dochub-meta" class="is-collapsed" data-dochub-chrome="1" aria-label="dochub document metadata">
+  <style>
+    #dochub-meta{{position:fixed;left:0;right:0;bottom:0;z-index:2147483646;box-sizing:border-box;
+      font:12px/1.4 'IBM Plex Mono',ui-monospace,Menlo,monospace;color:#e8eef6;
+      transition:transform .18s ease,opacity .18s ease}}
+    #dochub-meta *{{box-sizing:border-box}}
+    #dochub-meta .dh-panel{{background:rgba(16,20,28,.96);border-top:1px solid #2a3548;
+      padding:.55rem .85rem .65rem;display:flex;flex-wrap:wrap;gap:.35rem .85rem;
+      align-items:flex-start;justify-content:space-between;box-shadow:0 -8px 28px rgba(0,0,0,.28)}}
+    #dochub-meta .dh-grid{{display:grid;grid-template-columns:auto 1fr;gap:.15rem .65rem;min-width:min(100%,42rem)}}
+    #dochub-meta .k{{color:#8b97a8}} #dochub-meta .v{{color:#e8eef6;overflow-wrap:anywhere}}
+    #dochub-meta a,#dochub-meta button{{color:#7eb6ff;background:transparent;border:1px solid #2a3548;
+      border-radius:6px;padding:.2rem .45rem;cursor:pointer;font:inherit;text-decoration:none}}
+    #dochub-meta a:hover,#dochub-meta button:hover{{border-color:#455872}}
+    #dochub-meta .dh-actions{{display:flex;flex-wrap:wrap;gap:.35rem;align-items:center}}
+    #dochub-meta .dh-chip{{display:none;position:fixed;left:.75rem;bottom:.75rem;z-index:2147483647;
+      align-items:center;gap:.4rem;padding:.4rem .65rem;border-radius:999px;cursor:pointer;
+      background:rgba(16,20,28,.94);border:1px solid #2a3548;color:#e8eef6;
+      box-shadow:0 8px 24px rgba(0,0,0,.3);font:600 11px/1 'IBM Plex Mono',ui-monospace,monospace;
+      letter-spacing:.04em;text-transform:uppercase}}
+    #dochub-meta .dh-chip:hover{{border-color:#7eb6ff}}
+    #dochub-meta .dh-chip .dot{{width:.45rem;height:.45rem;border-radius:50%;background:#3ecf8e;
+      box-shadow:0 0 0 3px rgba(62,207,142,.18)}}
+    #dochub-meta.is-collapsed .dh-panel{{display:none}}
+    #dochub-meta.is-collapsed .dh-chip{{display:inline-flex}}
+    #dochub-meta:not(.is-collapsed) ~ #dochub-meta-pad,
+    body:has(#dochub-meta:not(.is-collapsed)){{padding-bottom:5.5rem !important}}
+    body:has(#dochub-meta.is-collapsed){{padding-bottom:0 !important}}
+    @media (prefers-reduced-motion:reduce){{#dochub-meta,.dh-panel{{transition:none;box-shadow:none}}}}
+  </style>
+  <div class="dh-panel">
+    <div class="dh-grid">
+      <span class="k">dochub</span><span class="v">{_esc(title)}</span>
+      <span class="k">id</span><span class="v">{_esc(doc.get("id") or "")}</span>
+      <span class="k">path</span><span class="v">{_esc(doc_path)}</span>
+      <span class="k">file</span><span class="v">{_esc(served)}</span>
+      <span class="k">meta</span><span class="v">{_esc(str(doc.get("kind") or ""))} · {_esc(str(doc.get("status") or ""))} · updated {_esc(str(doc.get("updated_at") or ""))}</span>
+    </div>
+    <div class="dh-actions">
+      <a href="/">Hub</a>
+      <button type="button" data-dh-copy="{_esc(doc_path)}">Copy path</button>
+      <button type="button" data-dh-collapse title="Collapse to corner chip">Collapse</button>
+      <a href="{bare_href}" title="Reload without this bar">Bare</a>
+    </div>
+  </div>
+  <button type="button" class="dh-chip" data-dh-expand title="Show dochub path and metadata">
+    <span class="dot" aria-hidden="true"></span>
+    dochub
+  </button>
+  <script>
+  (function () {{
+    var root = document.getElementById('dochub-meta');
+    if (!root) return;
+    var KEY = 'dochub-meta-collapsed';
+    function setCollapsed(on) {{
+      root.classList.toggle('is-collapsed', !!on);
+      try {{ localStorage.setItem(KEY, on ? '1' : '0'); }} catch (e) {{}}
+    }}
+    // Default collapsed; only expand when user previously chose expand ('0').
+    var pref = null;
+    try {{ pref = localStorage.getItem(KEY); }} catch (e) {{}}
+    setCollapsed(pref !== '0');
+    root.addEventListener('click', function (ev) {{
+      var t = ev.target.closest('[data-dh-collapse],[data-dh-expand],[data-dh-copy]');
+      if (!t || !root.contains(t)) return;
+      if (t.hasAttribute('data-dh-collapse')) {{ setCollapsed(true); return; }}
+      if (t.hasAttribute('data-dh-expand')) {{ setCollapsed(false); return; }}
+      if (t.hasAttribute('data-dh-copy')) {{
+        var p = t.getAttribute('data-dh-copy') || '';
+        navigator.clipboard.writeText(p).then(function () {{
+          var prev = t.textContent; t.textContent = 'Copied';
+          setTimeout(function () {{ t.textContent = prev; }}, 1200);
+        }}).catch(function () {{}});
+      }}
+    }});
+  }})();
+  </script>
+</aside>
+"""
+
+
+def inject_meta_bar(html: str, bar: str) -> str:
+    lower = html.lower()
+    idx = lower.rfind("</body>")
+    if idx >= 0:
+        return html[:idx] + bar + html[idx:]
+    return html + bar
+
+
+def render_markdown_page(
+    title: str,
+    source: str,
+    *,
+    raw_href: str,
+    doc: dict[str, Any] | None = None,
+    served_file: Path | None = None,
+) -> str:
     """HTML shell that renders Markdown with vendored marked.js."""
     # Escape < so a </script> inside the markdown cannot break out of the JSON script tag.
     payload = json.dumps(source, ensure_ascii=False).replace("<", "\\u003c")
+    path_line = ""
+    if doc is not None:
+        doc_path = doc.get("path") or ""
+        served = str(served_file.resolve()) if served_file else doc_path
+        path_line = (
+            f'<div class="paths"><div><span class="k">path</span> {_esc(doc_path)}</div>'
+            f'<div><span class="k">file</span> {_esc(served)}</div>'
+            f'<div><span class="k">id</span> {_esc(doc.get("id") or "")}</div></div>'
+        )
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -750,13 +1829,16 @@ def render_markdown_page(title: str, source: str, *, raw_href: str) -> str:
     body {{ margin:0; font:16px/1.6 'IBM Plex Sans',system-ui,sans-serif; background:
       radial-gradient(900px 420px at 12% -10%,#1c2838 0%,transparent 55%), var(--bg); color:var(--fg); }}
     header {{
-      position:sticky; top:0; z-index:5; display:flex; flex-wrap:wrap; gap:.75rem; align-items:center;
+      position:sticky; top:0; z-index:5; display:flex; flex-wrap:wrap; gap:.75rem; align-items:flex-start;
       justify-content:space-between; padding:.75rem 1.25rem; border-bottom:1px solid var(--line);
       background:rgba(16,20,28,.92); backdrop-filter:blur(10px);
     }}
     header a {{ color:var(--accent); text-decoration:none; font-size:.9rem; }}
     header a:hover {{ text-decoration:underline; }}
     header .meta {{ color:var(--muted); font:500 .85rem/1.3 'IBM Plex Mono',monospace; }}
+    header .paths {{ margin-top:.45rem; font:400 .72rem/1.45 'IBM Plex Mono',monospace; color:var(--fg);
+      overflow-wrap:anywhere; max-width:52rem; }}
+    header .paths .k {{ color:var(--muted); display:inline-block; min-width:2.8rem; }}
     main {{ max-width:48rem; margin:0 auto; padding:1.6rem 1.25rem 4rem; }}
     .md h1,.md h2,.md h3,.md h4 {{ line-height:1.25; margin:1.4rem 0 .6rem; font-family:'IBM Plex Sans',system-ui,sans-serif; }}
     .md h1 {{ font-size:1.85rem; border-bottom:1px solid var(--line); padding-bottom:.4rem; letter-spacing:-.02em; }}
@@ -783,6 +1865,7 @@ def render_markdown_page(title: str, source: str, *, raw_href: str) -> str:
     <div>
       <a href="/">← hub</a>
       <span class="meta"> · {_esc(title)}</span>
+      {path_line}
     </div>
     <a href="{_esc(raw_href)}">View raw</a>
   </header>
@@ -876,30 +1959,48 @@ class DochubHandler(BaseHTTPRequestHandler):
         slug = (body.get("slug") or "").strip() or None
         all_docs = bool(body.get("all"))
 
-        if path == "/api/pause":
+        if path in ("/api/pause", "/api/archive"):
+            # /api/pause kept as alias; pause/play UI removed in 0.3.
             if not all_docs and not (org or workspace or slug):
                 self._send_json(400, {"ok": False, "error": "need org/workspace/slug or all"})
                 return
             reg = load_registry()
-            changed = set_status(
-                reg, "paused", org=org, workspace=workspace, slug=slug, all_docs=all_docs
+            changed = archive_docs(
+                reg, org=org, workspace=workspace, slug=slug, all_docs=all_docs
             )
             save_registry(reg)
-            self._send_json(200, {"ok": True, "action": "pause", "count": len(changed),
+            self._send_json(200, {"ok": True, "action": "archive", "count": len(changed),
                                   "ids": [d["id"] for d in changed]})
             return
 
-        if path == "/api/resume":
+        if path in ("/api/resume", "/api/restore"):
             if not all_docs and not (org or workspace or slug):
                 self._send_json(400, {"ok": False, "error": "need org/workspace/slug or all"})
                 return
             reg = load_registry()
-            changed = set_status(
-                reg, "mounted", org=org, workspace=workspace, slug=slug, all_docs=all_docs
+            changed = restore_docs(
+                reg, org=org, workspace=workspace, slug=slug, all_docs=all_docs
             )
             save_registry(reg)
-            self._send_json(200, {"ok": True, "action": "resume", "count": len(changed),
+            self._send_json(200, {"ok": True, "action": "restore", "count": len(changed),
                                   "ids": [d["id"] for d in changed]})
+            return
+
+        if path == "/api/plan/open":
+            if not (org and workspace and slug):
+                self._send_json(400, {"ok": False, "error": "need org, workspace, and slug"})
+                return
+            reg = load_registry()
+            doc = lookup_doc(reg, org, workspace, slug)
+            if not doc:
+                self._send_json(404, {"ok": False, "error": "unknown document"})
+                return
+            if doc.get("status") == "archived":
+                self._send_json(409, {"ok": False, "error": "document is archived"})
+                return
+            result = open_plan_bridge(doc)
+            code = 200 if result.get("ok") else 500
+            self._send_json(code, result)
             return
 
         if path == "/api/rm":
@@ -908,13 +2009,25 @@ class DochubHandler(BaseHTTPRequestHandler):
                 if not (org or workspace or slug):
                     self._send_json(400, {"ok": False, "error": "need org+workspace+slug or all"})
                     return
+            delete_files = bool(body.get("delete_files"))
             reg = load_registry()
             removed = remove_docs(
                 reg, org=org, workspace=workspace, slug=slug, all_docs=all_docs
             )
+            deleted_paths: list[str] = []
+            if delete_files:
+                deleted_paths = delete_registered_files(removed)
             save_registry(reg)
-            self._send_json(200, {"ok": True, "action": "rm", "count": len(removed),
-                                  "ids": [d["id"] for d in removed]})
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "action": "rm",
+                    "count": len(removed),
+                    "ids": [d["id"] for d in removed],
+                    "deleted_paths": deleted_paths,
+                },
+            )
             return
 
         self._send_json(404, {"ok": False, "error": "unknown API route"})
@@ -978,11 +2091,21 @@ class DochubHandler(BaseHTTPRequestHandler):
                     + "</p>",
                 )
                 return
+            if doc.get("status") == "archived":
+                self._send_html(
+                    503,
+                    "<h1>Archived</h1>"
+                    f"<p>{_esc(doc.get('title') or doc['id'])} is archived.</p>"
+                    f"<p>Restore it from the hub <strong>Archived</strong> tab.</p>"
+                    f"<p><a href=\"/\">Back to hub</a></p>",
+                )
+                return
             if doc.get("status") != "mounted":
                 self._send_html(
                     503,
-                    "<h1>Paused</h1>"
-                    f"<p>{_esc(doc.get('title') or doc['id'])} is registered but not mounted.</p>"
+                    "<h1>Not live</h1>"
+                    f"<p>{_esc(doc.get('title') or doc['id'])} is registered but not live.</p>"
+                    f"<p>Restore it from the hub <strong>Archived</strong> tab if needed.</p>"
                     f"<p><a href=\"/\">Back to hub</a></p>",
                 )
                 return
@@ -991,27 +2114,37 @@ class DochubHandler(BaseHTTPRequestHandler):
                 self._send_html(404, f"<h1>Missing path</h1><p>{_esc(str(root))}</p>")
                 return
 
+            qs = urllib.parse.parse_qs(parsed.query)
+            bare = (qs.get("bare") or [""])[0] in {"1", "true", "yes"}
+
             rel_parts = parts[4:]
             if root.is_file():
                 # Single-file registration: only serve that file at index
                 if not rel_parts or rel_parts == ["index.html"]:
-                    self._serve_file(root, want_raw=want_raw)
+                    self._serve_file(root, want_raw=want_raw, doc=doc, bare=bare)
                     return
                 self._send_html(404, "<h1>Not found</h1>")
                 return
 
             # Directory
             if not rel_parts:
+                plan_k = resolve_plan_kind(doc, root)
+                if plan_k:
+                    if not path.endswith("/"):
+                        self._redirect_slash(path)
+                        return
+                    self._send_html(200, render_plan_launcher(doc))
+                    return
                 # redirect to trailing slash index
                 for name in ("index.html", "index.htm", "README.md", "readme.md"):
                     candidate = root / name
                     if candidate.is_file():
-                        self._serve_file(candidate, want_raw=want_raw)
+                        self._serve_file(candidate, want_raw=want_raw, doc=doc, bare=bare)
                         return
                 if not path.endswith("/"):
                     self._redirect_slash(path)
                     return
-                self._send_listing(root)
+                self._send_listing(root, doc=doc)
                 return
 
             rel = "/".join(rel_parts)
@@ -1027,14 +2160,14 @@ class DochubHandler(BaseHTTPRequestHandler):
                 for name in ("index.html", "index.htm", "README.md", "readme.md"):
                     idx = target / name
                     if idx.is_file():
-                        self._serve_file(idx, want_raw=want_raw)
+                        self._serve_file(idx, want_raw=want_raw, doc=doc, bare=bare)
                         return
-                self._send_listing(target)
+                self._send_listing(target, doc=doc)
                 return
             if not target.is_file():
                 self._send_html(404, "<h1>Not found</h1>")
                 return
-            self._serve_file(target, want_raw=want_raw)
+            self._serve_file(target, want_raw=want_raw, doc=doc, bare=bare)
             return
 
         self._send_html(404, "<h1>Not found</h1><p><a href=\"/\">Hub</a></p>")
@@ -1044,9 +2177,14 @@ class DochubHandler(BaseHTTPRequestHandler):
         self.send_header("Location", urllib.parse.quote(path + "/"))
         self.end_headers()
 
-    def _send_listing(self, folder: Path) -> None:
+    def _send_listing(self, folder: Path, *, doc: dict[str, Any] | None = None) -> None:
         """Simple folder listing; folders end in / so relative links keep working."""
-        listing = [f"<h1>Index of {_esc(folder.name)}</h1><ul>", '<li><a href="../">../</a></li>']
+        listing = [
+            f"<h1>Index of {_esc(folder.name)}</h1>",
+            f"<p><code>{_esc(str(folder.resolve()))}</code></p>",
+            "<ul>",
+            '<li><a href="../">../</a></li>',
+        ]
         try:
             for child in sorted(folder.iterdir()):
                 if child.name.startswith("."):
@@ -1059,10 +2197,26 @@ class DochubHandler(BaseHTTPRequestHandler):
             self._send_html(500, f"<h1>Error</h1><p>{_esc(str(e))}</p>")
             return
         listing.append("</ul>")
-        self._send_html(200, "\n".join(listing))
+        body = "\n".join(listing)
+        html = (
+            "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+            f"<title>{_esc(folder.name)}</title></head><body>"
+            f"{body}</body></html>"
+        )
+        if doc is not None:
+            html = inject_meta_bar(html, render_meta_bar(doc, folder))
+        self._send_html(200, html)
 
-    def _serve_file(self, path: Path, *, want_raw: bool = False) -> None:
+    def _serve_file(
+        self,
+        path: Path,
+        *,
+        want_raw: bool = False,
+        doc: dict[str, Any] | None = None,
+        bare: bool = False,
+    ) -> None:
         is_md = path.suffix.lower() in {".md", ".markdown"}
+        is_html = path.suffix.lower() in {".html", ".htm"}
         try:
             data = path.read_bytes()
         except OSError as e:
@@ -1074,7 +2228,15 @@ class DochubHandler(BaseHTTPRequestHandler):
                 text = data.decode("utf-8")
             except UnicodeDecodeError:
                 text = data.decode("utf-8", errors="replace")
-            html = render_markdown_page(path.name, text, raw_href="?raw=1")
+            html = render_markdown_page(
+                path.name,
+                text,
+                raw_href="?raw=1",
+                doc=None if bare else doc,
+                served_file=None if bare else path,
+            )
+            if doc is not None and not bare:
+                html = inject_meta_bar(html, render_meta_bar(doc, path))
             self._send_html(200, html)
             return
 
@@ -1083,8 +2245,18 @@ class DochubHandler(BaseHTTPRequestHandler):
             ctype = "application/octet-stream"
         if is_md:
             ctype = "text/plain; charset=utf-8"
-        if path.suffix.lower() in {".html", ".htm"} and "charset" not in (ctype or ""):
+        if is_html and "charset" not in (ctype or ""):
             ctype = "text/html; charset=utf-8"
+
+        if is_html and doc is not None and not bare:
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                text = data.decode("utf-8", errors="replace")
+            text = inject_meta_bar(text, render_meta_bar(doc, path))
+            data = text.encode("utf-8")
+            ctype = "text/html; charset=utf-8"
+
         self._send(200, data, ctype)
 
 
@@ -1146,15 +2318,25 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("--path", required=True, help="File or directory to serve")
     add.add_argument("--title", default="")
     add.add_argument("--summary", default="")
-    add.add_argument("--kind", default="auto", choices=["auto", "html", "md", "dir", "file"])
+    add.add_argument(
+        "--kind",
+        default="auto",
+        choices=["auto", "html", "md", "dir", "file", "plan", "recap"],
+    )
     add.add_argument("--session-hint", default="")
-    add.add_argument("--mount", action="store_true", help="Serve immediately (default off unless set)")
+    add.add_argument(
+        "--mount",
+        action="store_true",
+        help="Register as Active/live (default: Archived until you restore or remount)",
+    )
     add.set_defaults(func=cmd_add)
 
     for name, help_text, fn in (
-        ("pause", "Unmount documents; keep registry entries", cmd_pause),
-        ("resume", "Remount documents", cmd_resume),
-        ("rm", "Remove registry entries", cmd_rm),
+        ("archive", "Soft-remove to Archived tab (recoverable)", cmd_archive),
+        ("restore", "Restore archived documents to Active (live)", cmd_restore),
+        ("pause", "Alias for archive (deprecated)", cmd_pause),
+        ("resume", "Alias for restore (deprecated)", cmd_resume),
+        ("rm", "Permanently remove registry entries", cmd_rm),
     ):
         sp = sub.add_parser(name, help=help_text)
         sp.add_argument("--org", default="")
@@ -1175,6 +2357,15 @@ def build_parser() -> argparse.ArgumentParser:
     st.add_argument("--slug", default="")
     st.add_argument("--json", action="store_true")
     st.set_defaults(func=cmd_status)
+
+    plan = sub.add_parser("plan", help="Agent-Native Plan / Recap bridge helpers")
+    plan_sub = plan.add_subparsers(dest="plan_command", required=True)
+    pop = plan_sub.add_parser("open", help="Start plan local serve and print the Plan viewer URL")
+    pop.add_argument("--org", required=True)
+    pop.add_argument("--workspace", required=True)
+    pop.add_argument("--slug", required=True)
+    pop.add_argument("--json", action="store_true")
+    pop.set_defaults(func=cmd_plan_open)
 
     return p
 
