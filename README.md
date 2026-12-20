@@ -81,6 +81,26 @@ Pause ≠ delete. Remove drops the registry entry. `--delete-files` only deletes
 - Buttons: Open, Pause/Resume, Remove (API), Copy cmd (for pasting into an AI session)
 - Markdown renders in-browser; `?raw=1` for plain text
 
+## Comments
+
+Select text on a served HTML or Markdown page and press **Comment** (or `c`). The text is
+highlighted and its comment sits beside it. On pages with no free margin, a numbered pin marks the
+text instead; click the pin or the text to read the comment. The **dochub** chip opens a side sheet
+with the page's comments and file details. If the text changes later, the comment moves under the
+nearest heading that still exists.
+
+```bash
+dochub comments list [--org O] [--workspace W] [--slug S] [--all] [--json]
+dochub comments resolve ID… [--undo]
+```
+
+Shortcuts: `c` comment, `]` / `[` next / previous, `r` resolve the picked comment, `\` side sheet,
+`?` list. Ctrl+Alt with the same key always works. Single keys start off on pages whose own scripts
+listen for keys; the side sheet has a switch per doc.
+
+Comments live in `~/.local/share/dochub/comments/<org>/<workspace>/<slug>.json`; your documents are
+never edited. `dochub rm` keeps them. Anchor check: `node tests/comments-anchor.test.js`.
+
 ## What it does not do
 
 - Track agents, panes, or project dev servers
