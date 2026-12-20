@@ -35,6 +35,7 @@ __version__ = "0.4.0"
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("DOCHUB_PORT") or 8747)
+BIND = os.environ.get("DOCHUB_BIND") or HOST  # listen address only; URLs keep using HOST
 HUB_URL = f"http://{HOST}:{PORT}/"
 DATA_DIR = Path(os.environ.get("DOCHUB_DATA", Path.home() / ".local/share/dochub"))
 REGISTRY_PATH = DATA_DIR / "registry.json"
@@ -625,7 +626,7 @@ def daemon_pid() -> int | None:
 def port_in_use() -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.settimeout(0.5)
-        return s.connect_ex((HOST, PORT)) == 0
+        return s.connect_ex((BIND, PORT)) == 0
 
 
 def wait_for_port(timeout: float = 5.0) -> bool:
@@ -2458,7 +2459,7 @@ def cmd_serve(_: argparse.Namespace) -> int:
     _ensure_data_dir()
     # Remount policy: keep status=mounted entries as-is (already in registry)
     ThreadingHTTPServer.allow_reuse_address = True
-    server = ThreadingHTTPServer((HOST, PORT), DochubHandler)
+    server = ThreadingHTTPServer((BIND, PORT), DochubHandler)
     PID_PATH.write_text(str(os.getpid()) + "\n", encoding="utf-8")
 
     def _shutdown(signum: int, _frame: Any) -> None:
