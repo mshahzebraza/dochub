@@ -12,7 +12,9 @@ mkdir -p "$BIN_DIR" "$LIB_DIR" "$UNIT_DIR" "$DATA_DIR/files" "$DATA_DIR/static"
 
 install -m 0755 "$ROOT/bin/dochub" "$BIN_DIR/dochub"
 install -m 0644 "$ROOT/lib/marked.min.js" "$LIB_DIR/marked.min.js"
+install -m 0644 "$ROOT/lib/comments.js" "$LIB_DIR/comments.js"
 install -m 0644 "$ROOT/lib/marked.min.js" "$DATA_DIR/static/marked.min.js"
+install -m 0644 "$ROOT/lib/comments.js" "$DATA_DIR/static/comments.js"
 install -m 0644 "$ROOT/systemd/dochub.service" "$UNIT_DIR/dochub.service"
 
 # Optional agent rule into ~/.agents/rules when that tree exists

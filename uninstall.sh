@@ -7,6 +7,7 @@ fi
 
 rm -f "${HOME}/.local/bin/dochub"
 rm -f "${HOME}/.local/lib/dochub/marked.min.js"
+rm -f "${HOME}/.local/lib/dochub/comments.js"
 rm -f "${HOME}/.config/systemd/user/dochub.service"
 rm -f "${HOME}/.agents/rules/dochub.md"
 rm -f "${HOME}/.claude/rules/dochub.md"
